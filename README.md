@@ -6,6 +6,7 @@ can answer questions like:
 
 - *Where is the highest point on the drawing?*
 - *How big is the lawned area?*
+- *What is the area of the Shed?* (resolves the label → the polygon it sits in)
 - *What is the boundary of the driveway?*
 - *How many trees are on this site?*
 - *What's the open garden area once the building and driveway are removed?*
@@ -47,7 +48,12 @@ cadq boundary --feature driveway-1 --format geojson
 cadq elevation max
 cadq trees                           # one-line tree count
 cadq garden                          # derive open-ground area
+cadq resolve "Shed"                  # subject → best feature id
 ```
+
+`cadq ingest` remembers the resulting cache path in your user config, so
+subsequent commands work from any directory without `--cache`. Pass
+`--cache <path>` (or set `CADQ_CACHE` for the MCP server) to override.
 
 ## CLI surface
 
@@ -73,7 +79,8 @@ cadq garden                          # derive open-ground area
 | `cadq elevation profile <x1> <y1> <x2> <y2>`         | Sampled profile + min/max/grade          |
 | `cadq nearest --to <id> [--type ...] [--limit N]`    | Nearest features by distance             |
 | `cadq topology adjacent --to <id>`                   | Features that touch / overlap            |
-| `cadq label search '<glob>'`                         | Search drawing text                      |
+| `cadq label search '<glob>'`                         | Search drawing text (returns containing feature) |
+| `cadq resolve "<subject>"`                           | Resolve a name ("the Shed") to ranked feature ids |
 | `cadq plan "<question>"`                             | Suggest a tool sequence (no execution)   |
 
 ### Domain shortcuts
@@ -119,7 +126,8 @@ default pack and the YAML format.
 After parsing the DXF with `ezdxf`, ingest runs these passes in order:
 
 1. **Layer + block classification** against the rule pack.
-2. **Polygon features** from closed polylines.
+2. **Polygon features** from closed polylines (unmapped polygons are
+   emitted as *pending* so the labelling pass can promote them).
 3. **Hatch features** (with hatch-pattern hints).
 4. **Block insert features** (point geometry: trees, manholes, etc.).
 5. **Polygonize pass** — recover regions from open edge-line networks
@@ -127,14 +135,62 @@ After parsing the DXF with `ezdxf`, ingest runs these passes in order:
 6. **Line features** for contours, boundaries, roof lines.
 7. **Spot elevations** from text + block attributes (`RL 12.34`, `FFL`,
    `IL`, `+`/`-` levels).
-8. **Label join** — text inside a polygon becomes the feature's `name`,
-   skipping numeric labels and contour features.
+8. **Label binding** — every text label is bound to *all* polygons that
+   contain it, ranked by smallest-enclosing-first and scored against
+   ontology hints. Bindings are stored in the `feature_labels` table.
+   The top-scoring inside-label is mirrored to `features.name`. Polygons
+   on unmapped layers that capture a strongly-hinted label (e.g. a polygon
+   labelled `Pond`) are *promoted* to the hinted ontology
+   (`landscape.water`); unpromoted pending polygons are dropped.
 9. **Tree de-duplication** — trunk point inside canopy polygon is
    collapsed; canopy wins, evidence is merged with `merge_rule:
    trunk-in-canopy`.
 
 Every classification is logged to `ontology_log` so `cadq explain` can
 show you *why*.
+
+## Label ↔ feature resolution
+
+"What is the area of the Shed?" doesn't translate to a single SQL query —
+the word *Shed* is text on an annotation layer, while the answer lives in
+a polygon on a building layer. cadq closes that gap with three signals
+working together:
+
+- **Smallest enclosing polygon.** When a label sits inside multiple
+  nested polygons (site ⊃ building ⊃ outbuilding), the *smallest*
+  container wins because it's the most specific reference. Larger
+  enclosing polygons are kept as alternatives.
+- **Ontology hints** (`label_hints` in `rules/layers.default.yaml`):
+  *Shed* → `building.outbuilding`, *Lawn* → `landscape.softscape.lawn`,
+  *Pond* → `landscape.water`, etc. A binding whose polygon ontology agrees
+  with the hint is boosted; conflicting ones are demoted.
+- **Promotion of unmapped polygons.** A closed polygon on an unrecognised
+  layer that captures a strongly-hinted label is promoted to the hinted
+  ontology with `evidence.rule = 'label-hint'` — useful for surveys whose
+  layer naming doesn't match any default rule.
+
+The `cadq resolve <query>` command (and `resolve_subject_tool` MCP tool)
+turns this into a one-shot lookup:
+
+```powershell
+cadq resolve "Shed"
+# {
+#   "matches": [
+#     { "feature_id": "outbuilding-3", "score": 0.95,
+#       "match_kind": "exact_label", "area_m2": 12.4, ... }
+#   ],
+#   "best": "outbuilding-3",
+#   "ambiguous": false
+# }
+# then:
+cadq area --feature outbuilding-3
+```
+
+When the top two candidates score within 10% of each other the response
+sets `ambiguous: true` so the AI harness asks the user to disambiguate
+instead of silently picking. `cadq label search` also returns each
+label's `containing_feature` so single-call "area of the thing labelled
+X" workflows are possible without the resolver.
 
 ## MCP server
 
@@ -187,8 +243,11 @@ Resolution order (first hit wins):
 
 The smoke suite builds an in-memory DXF (lawn, driveway-by-edge-lines,
 contours, RL spot levels, tree trunk inside canopy, manhole, site
-boundary) and exercises the full pipeline end-to-end. **22 tests** cover
-classification, polygonize, label join, tree de-dup, garden derivation,
+boundary, a building polygon labelled "SHED" nested inside the site, and
+a `Pond`-labelled polygon on an unmapped layer) and exercises the full
+pipeline end-to-end. **28 tests** cover classification, polygonize,
+label binding (smallest-enclosing, ontology hints, label-hint
+promotion), subject resolution, tree de-dup, garden derivation,
 elevation queries, topology, plan/explain, and PascalCase + survey-style
 layer recognition.
 
@@ -211,4 +270,5 @@ Roadmap (`# TODO` markers in code):
 - Polygonize closed wall networks into a building footprint.
 - Xref resolution.
 - Paper-space layout ingest.
-- Confidence-weighted label join (multiple texts per polygon).
+- Leader / multileader → feature binding (currently only point-in-polygon).
+- Embedding-based fallback for free-form subject queries.

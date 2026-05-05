@@ -30,6 +30,7 @@ except Exception as exc:  # pragma: no cover
     ) from exc
 
 from cadq import __version__
+from cadq import config as user_config
 from cadq.ingest import ingest as ingest_file
 from cadq.queries import (
     adjacent_features,
@@ -48,6 +49,7 @@ from cadq.queries import (
     list_layers,
     nearest_features,
     plan as plan_query,
+    resolve_subject,
 )
 from cadq.store import find_default_cache
 
@@ -84,6 +86,9 @@ def _cache() -> Path:
     env = os.environ.get("CADQ_CACHE")
     if env and Path(env).exists():
         return Path(env)
+    last = user_config.get("last_cache")
+    if last and Path(last).exists():
+        return Path(last)
     found = find_default_cache(Path.cwd())
     if not found:
         raise RuntimeError(
@@ -112,6 +117,7 @@ def ingest(source: str, rules: str | None = None) -> dict[str, Any]:
     """
     out = ingest_file(source, rules=rules)
     _set_active(out)
+    user_config.set_("last_cache", str(out))
     return {"cache": str(out), "source": str(source)}
 
 
@@ -219,8 +225,26 @@ def topology_adjacent_tool(
 
 @server.tool()
 def label_search_tool(pattern: str) -> list[dict[str, Any]]:
-    """Search drawing text labels (glob pattern, e.g. `drive*`)."""
+    """Search drawing text labels (glob pattern, e.g. `drive*`).
+
+    Each row carries the *smallest enclosing feature* in
+    ``containing_feature`` (or ``None`` if the label sits outside every
+    polygon), so you can answer "area of the X?" with one follow-up call.
+    """
     return label_search(_cache(), pattern)
+
+
+@server.tool()
+def resolve_subject_tool(query: str, limit: int = 5) -> dict[str, Any]:
+    """Resolve a natural-language subject ("the Shed", "front lawn") to one
+    or more candidate feature ids.
+
+    **Call this first** for any name-bearing question ("area of X",
+    "boundary of Y", "how big is Z"). Pass the returned ``best`` to
+    ``area`` / ``boundary`` / ``nearest_tool``. If ``ambiguous`` is true,
+    list the top matches to the user and ask which one they meant.
+    """
+    return resolve_subject(_cache(), query, limit=limit)
 
 
 @server.tool()

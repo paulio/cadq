@@ -40,6 +40,7 @@ from cadq.queries import (
     list_layers,
     nearest_features,
     plan as plan_query,
+    resolve_subject,
 )
 from cadq.store import find_default_cache
 
@@ -61,11 +62,19 @@ def _resolve_cache(cache: Path | None) -> Path:
             typer.echo(f"Cache not found: {cache}", err=True)
             raise typer.Exit(2)
         return cache
+    # Prefer the most-recently-ingested cache (persisted by `cadq ingest`)
+    # so commands work regardless of the user's current directory.
+    last = user_config.get("last_cache")
+    if last:
+        last_path = Path(last)
+        if last_path.exists():
+            return last_path
     found = find_default_cache(Path.cwd())
     if not found:
         typer.echo(
-            "No .cadqcache found in the current folder. "
-            "Run `cadq ingest <file.dwg|.dxf>` first, or pass --cache.",
+            "No .cadqcache found. Run `cadq ingest <file.dwg|.dxf>` first, "
+            "or pass --cache <path>. The most recently ingested cache is "
+            "remembered automatically.",
             err=True,
         )
         raise typer.Exit(2)
@@ -122,8 +131,14 @@ def ingest(
     cache: Path | None = typer.Option(None, help="Output cache path. Defaults to <source>.cadqcache."),
     fmt: str = typer.Option("json", "--format", "-f"),
 ) -> None:
-    """Parse a drawing and build a `.cadqcache` index."""
+    """Parse a drawing and build a `.cadqcache` index.
+
+    The resulting cache path is persisted as the *active* cache so
+    subsequent commands (`cadq info`, `cadq resolve`, ...) work without
+    needing `--cache` even when run from a different directory.
+    """
     out = ingest_file(source, rules=rules, cache=cache)
+    user_config.set_("last_cache", str(out))
     payload = {"cache": str(out), "source": str(source)}
     _emit(payload, fmt)
 
@@ -336,6 +351,25 @@ def label_search_cmd(
     """Search drawing text for a pattern."""
     cp = _resolve_cache(cache)
     _emit(label_search(cp, pattern), fmt)
+
+
+@app.command()
+def resolve(
+    query: str = typer.Argument(..., help="Subject to resolve, e.g. 'Shed'."),
+    rules: Path | None = typer.Option(None, "--rules", help="Custom ontology rules YAML."),
+    limit: int = typer.Option(5, "--limit", help="Max candidate matches to return."),
+    cache: Path | None = typer.Option(None),
+    fmt: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """Resolve a natural-language subject to a feature id.
+
+    Use this *before* `area`, `boundary`, or `nearest` when the user names
+    a thing ("the Shed", "front lawn", "main house") rather than passing a
+    feature id. Returns ranked candidates with evidence; the AI harness
+    should pick `best` unless `ambiguous` is `true`.
+    """
+    cp = _resolve_cache(cache)
+    _emit(resolve_subject(cp, query, rules=rules, limit=limit), fmt)
 
 
 @app.command()

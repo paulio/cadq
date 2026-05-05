@@ -27,6 +27,7 @@ from cadq.queries import (
     list_layers,
     nearest_features,
     plan,
+    resolve_subject,
 )
 
 
@@ -46,6 +47,9 @@ def _make_sample_dxf(path: Path) -> None:
     doc.layers.add("L-DRAIN-MH", color=4)
     doc.layers.add("L-LABELS", color=7)
     doc.layers.add("SiteBdy", color=5)
+    doc.layers.add("Building", color=6)
+    # Deliberately unmapped layer name — used to test label-hint promotion.
+    doc.layers.add("MiscRegions", color=7)
 
     # Define blocks for INSERTs.
     tree_blk = doc.blocks.new(name="TREE-OAK")
@@ -99,9 +103,26 @@ def _make_sample_dxf(path: Path) -> None:
 
     # Site boundary enclosing the whole drawing (closed polyline).
     msp.add_lwpolyline(
-        [(-2, -2), (30, -2), (30, 25), (-2, 25), (-2, -2)],
+        [(-5, -5), (60, -5), (60, 30), (-5, 30), (-5, -5)],
         dxfattribs={"layer": "SiteBdy", "closed": True},
     )
+
+    # A small outbuilding polygon on the Building layer with a 'SHED' label
+    # inside.  The label sits inside *both* the site boundary polygon and
+    # the building polygon — the resolver must pick the smaller one.
+    msp.add_lwpolyline(
+        [(35, 0), (45, 0), (45, 10), (35, 10), (35, 0)],
+        dxfattribs={"layer": "Building", "closed": True},
+    )
+    msp.add_text("SHED", dxfattribs={"layer": "L-LABELS"}).set_placement((40, 5))
+
+    # An unmapped polygon with a strongly-hinted label — should be promoted
+    # via the label_hints rule ("pond" → landscape.water).
+    msp.add_lwpolyline(
+        [(50, 15), (55, 15), (55, 20), (50, 20), (50, 15)],
+        dxfattribs={"layer": "MiscRegions", "closed": True},
+    )
+    msp.add_text("Pond", dxfattribs={"layer": "L-LABELS"}).set_placement((52.5, 17.5))
 
     doc.saveas(path)
 
@@ -192,10 +213,10 @@ def test_lawn_label_join(cache: Path) -> None:
 
 def test_info_extents_real(cache: Path) -> None:
     meta = info(cache)
-    # Extents must come from real geometry. With the SiteBdy at -2..30 / -2..25
+    # Extents must come from real geometry. With the SiteBdy at -5..60 / -5..30
     # and contours up to z=15, the recomputed extents should reflect that.
-    assert meta.extents["min_x"] == pytest.approx(-2.0)
-    assert meta.extents["max_x"] >= 30.0
+    assert meta.extents["min_x"] == pytest.approx(-5.0)
+    assert meta.extents["max_x"] >= 55.0
     assert meta.extents["max_z"] == pytest.approx(15.0)
 
 
@@ -238,6 +259,60 @@ def test_plan_keywords() -> None:
     assert "elevation_max" in p["suggested_tools"]
     p2 = plan("how big is the lawned area?")
     assert any("landscape.softscape.lawn" in t for t in p2["suggested_tools"])
+
+
+def test_resolve_shed_picks_smallest_enclosing(cache: Path) -> None:
+    # 'SHED' label sits inside both the site boundary polygon and the
+    # smaller building polygon. The resolver must pick the building.
+    out = resolve_subject(cache, "Shed")
+    assert out["best"] is not None, out
+    best = out["matches"][0]
+    assert best["layer"] == "Building"
+    assert best["geom_kind"] == "polygon"
+    # Building is 10x10 = 100 m² in metric units, site is 65x35 = 2275 m².
+    assert best["area_m2"] == pytest.approx(100.0, rel=1e-6)
+    # Match kind should be label-based, not ontology-fallback.
+    assert best["match_kind"] in {"exact_label", "substring_label"}
+
+
+def test_resolve_shed_case_insensitive(cache: Path) -> None:
+    for q in ("shed", "SHED", "  Shed  "):
+        out = resolve_subject(cache, q)
+        assert out["best"] is not None
+        assert out["matches"][0]["layer"] == "Building"
+
+
+def test_resolve_front_lawn_uses_name(cache: Path) -> None:
+    # 'Front Lawn' was bound to the lawn polygon in ingest.
+    out = resolve_subject(cache, "Front Lawn")
+    assert out["best"] is not None
+    assert out["matches"][0]["ontology"] == "landscape.softscape.lawn"
+
+
+def test_resolve_unknown_returns_empty(cache: Path) -> None:
+    out = resolve_subject(cache, "definitely-not-in-the-drawing-xyz")
+    assert out["matches"] == []
+    assert out["best"] is None
+    assert out["note"] is not None
+
+
+def test_label_hint_promotes_unmapped_polygon(cache: Path) -> None:
+    # The MiscRegions polygon labelled 'Pond' should be promoted to
+    # landscape.water by the label_hint pass.
+    waters = list_features(cache, ontology_prefix="landscape.water")
+    promoted = [f for f in waters if f.layer == "MiscRegions"]
+    assert len(promoted) == 1
+    ev = promoted[0].evidence
+    assert any(e.get("rule") == "label-hint" for e in ev), ev
+
+
+def test_label_search_includes_containing_feature(cache: Path) -> None:
+    rows = label_search(cache, "shed")
+    assert rows, rows
+    cf = rows[0]["containing_feature"]
+    assert cf is not None
+    assert cf["layer"] == "Building"
+    assert cf["area_m2"] == pytest.approx(100.0, rel=1e-6)
     p3 = plan("what is the boundary of the driveway?")
     assert any("driveway" in t for t in p3["suggested_tools"])
     assert any("boundary" in t for t in p3["suggested_tools"])
@@ -312,8 +387,8 @@ def test_garden_area_default(cache: Path) -> None:
     """Garden = site - building/hardscape/water/manhole footprints."""
     out = garden_area(cache)
     assert out is not None
-    # Site is 32 x 27 = 864 sq.units (also m² since INSUNITS=meters)
-    assert out["site_area_m2"] == pytest.approx(864.0, rel=1e-6)
+    # Site is 65 x 35 = 2275 sq.units (also m² since INSUNITS=meters)
+    assert out["site_area_m2"] == pytest.approx(2275.0, rel=1e-6)
     # Garden < site (we subtracted at least the driveway 80 m²).
     assert out["garden_area_m2"] < out["site_area_m2"]
     # The driveway subtraction prefix should report 80 m² removed.

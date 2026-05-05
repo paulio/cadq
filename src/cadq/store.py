@@ -16,7 +16,7 @@ from pathlib import Path
 import duckdb
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 DDL = [
@@ -115,7 +115,7 @@ DDL = [
     """
     CREATE TABLE IF NOT EXISTS features (
         id           VARCHAR PRIMARY KEY,   -- stable slug, e.g. 'lawn-1'
-        ontology     VARCHAR NOT NULL,
+        ontology     VARCHAR,                -- nullable while pending; cleaned at end of ingest
         name         VARCHAR,
         layer        VARCHAR,
         geom_kind    VARCHAR,               -- 'polygon' | 'line' | 'point'
@@ -141,6 +141,24 @@ DDL = [
         note          VARCHAR
     );
     """,
+    # --- label ↔ feature bindings ----------------------------------------
+    # Many-to-many: one label may bind to several candidate features (e.g.
+    # nested polygons), and one feature may have multiple labels (e.g.
+    # "SHED" plus a block ATTRIB).  The resolver scores rows in this table
+    # to answer "what is the area of the X?" questions.
+    """
+    CREATE TABLE IF NOT EXISTS feature_labels (
+        id           BIGINT PRIMARY KEY,
+        feature_id   VARCHAR,           -- features(id)
+        text_id      BIGINT,            -- texts(id), nullable for synthetic
+        text         VARCHAR,           -- original label text
+        text_norm    VARCHAR,           -- lowercased / stripped for search
+        relation     VARCHAR,           -- 'inside' | 'enclosing' | 'attribute' | 'nearest' | 'leader'
+        distance_du  DOUBLE,            -- 0 when contained
+        confidence   DOUBLE,            -- 0..1 score after ontology compat
+        rule         VARCHAR            -- which heuristic produced the row
+    );
+    """,
 ]
 
 
@@ -150,6 +168,8 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_features_onto  ON features(ontology);",
     "CREATE INDEX IF NOT EXISTS idx_features_layer ON features(layer);",
     "CREATE INDEX IF NOT EXISTS idx_spots_layer    ON spot_elevations(layer);",
+    "CREATE INDEX IF NOT EXISTS idx_flabels_text   ON feature_labels(text_norm);",
+    "CREATE INDEX IF NOT EXISTS idx_flabels_fid    ON feature_labels(feature_id);",
 ]
 
 

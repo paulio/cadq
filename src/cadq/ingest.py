@@ -291,7 +291,8 @@ def ingest(
         _build_features_from_polygonize(con, doc, onto, counters)
         _build_line_features(con, doc, onto, counters)
         _extract_spot_elevations(con, doc, onto, counters)
-        _label_features_from_text(con)
+        _label_features_from_text(con, onto)
+        _drop_unpromoted_pending_features(con)
         _dedupe_tree_features(con)
         _update_extents_from_entities(con)
         con.commit()
@@ -555,11 +556,11 @@ def _build_features_from_polylines(con, doc, onto: Ontology, counters: _Counters
     ).fetchall()
     for eid, handle, layer, kind, is_closed, wkb_bytes, zmin, zmax in rows:
         ontology_type, conf = _layer_ontology(con, layer)
-        if not ontology_type:
-            continue
         # Contours and similar line-natured ontologies should not become
         # polygon features even when the source polyline happens to close.
-        if ontology_type.startswith(("survey.contour", "survey.surface", "building.roof")):
+        if ontology_type and ontology_type.startswith(
+            ("survey.contour", "survey.surface", "building.roof")
+        ):
             continue
         try:
             geom = shp_wkb.loads(bytes(wkb_bytes))
@@ -569,9 +570,15 @@ def _build_features_from_polylines(con, doc, onto: Ontology, counters: _Counters
             continue
         area_du = float(geom.area)
         area_m2 = area_du * units_to_m * units_to_m
-        fid = _new_feature_id(con, ontology_type, counters)
+        # Unmapped layers: emit a pending feature so the labelling pass can
+        # promote it via label_hints (e.g. 'Pond' → landscape.water).
+        # Unpromoted pending features are dropped at the end of ingest.
+        is_pending = ontology_type is None
+        slug_ontology = ontology_type or "pending"
+        fid = _new_feature_id(con, slug_ontology, counters)
+        rule = "layer-ontology" if ontology_type else "unmapped-polygon-pending"
         evidence = [{
-            "handle": handle, "layer": layer, "rule": "layer-ontology",
+            "handle": handle, "layer": layer, "rule": rule,
             "kind": kind, "confidence": conf,
         }]
         con.execute(
@@ -589,8 +596,15 @@ def _build_features_from_polylines(con, doc, onto: Ontology, counters: _Counters
         )
         con.execute(
             "INSERT INTO ontology_log VALUES (?, ?, ?, ?, ?, ?)",
-            ["feature", fid, "polyline-closed-on-layer", ontology_type, conf, layer],
+            ["feature", fid, rule, ontology_type, conf, layer],
         )
+        # Mark pending rows so cleanup is unambiguous even if a later pass
+        # adds other NULL-ontology features.
+        if is_pending:
+            con.execute(
+                "INSERT INTO ontology_log VALUES (?, ?, ?, ?, ?, ?)",
+                ["feature", fid, "pending-await-label-hint", None, None, layer],
+            )
 
 
 def _build_features_from_hatches(con, doc, onto: Ontology, counters: _Counters) -> None:
@@ -917,55 +931,232 @@ def _build_line_features(con, doc, onto: Ontology, counters: _Counters) -> None:
         )
 
 
-def _label_features_from_text(con) -> None:
-    """For each unnamed polygon feature on a nameable ontology, pick the
-    nearest text label whose centroid lies inside the polygon and assign it
-    as the name.
+def _label_features_from_text(con, onto: Ontology) -> None:
+    """Bind text labels to polygon features and write `feature_labels` rows.
 
-    Pure-numeric labels (`12.5`, `RL 17.50`) are skipped — those are levels.
-    Contour, survey, and annotation features are skipped — naming them with
-    ambient text creates false attributions.
+    For each non-numeric label point:
+      1. Find every polygon feature whose geometry contains the point.
+      2. Sort them by area ascending — the *smallest* container is the
+         most specific reference, so it gets ``relation='inside'`` with
+         the highest score.
+      3. Larger nested containers get ``relation='enclosing'`` with a
+         lower score (kept so the resolver can offer alternatives).
+      4. If no polygon contains the label, skip it (we may add a
+         leader-line / nearest-neighbour pass later).
+
+    Scoring also factors in *ontology compatibility* via the YAML
+    ``label_hints``: a polygon whose ontology agrees with the label hint
+    is boosted, a conflicting one is demoted.
+
+    A polygon with **no** ontology that captures a strongly-hinted label
+    is *promoted* to the hinted ontology (e.g. an unmapped polygon
+    containing the text "Shed" becomes ``building.outbuilding``).
+
+    The top-scoring label per feature is mirrored to ``features.name``
+    for backwards compatibility with callers that read that column
+    directly.
     """
     feat_rows = con.execute(
         """
-        SELECT id, ontology, wkb FROM features
-        WHERE name IS NULL AND geom_kind = 'polygon'
+        SELECT id, ontology, layer, area_du, wkb, name
+        FROM features
+        WHERE geom_kind = 'polygon'
         """
     ).fetchall()
     if not feat_rows:
         return
-    text_rows = con.execute("SELECT text, x, y FROM texts").fetchall()
+    text_rows = con.execute(
+        "SELECT id, text, x, y, kind FROM texts"
+    ).fetchall()
     if not text_rows:
         return
 
-    candidates: list[tuple[str, Point]] = []
-    for text, x, y in text_rows:
-        t = (text or "").strip()
-        if not t:
+    # Build polygon list once.
+    polys: list[tuple[str, str | None, str | None, float | None, BaseGeometry, str | None]] = []
+    for fid, ontology, layer, area_du, blob, fname in feat_rows:
+        try:
+            g = shp_wkb.loads(bytes(blob))
+        except Exception:
             continue
-        if _LEVEL_RE.fullmatch(t.replace(" ", "")):
+        if g.is_empty:
             continue
-        if all((c.isdigit() or c in ".+-") for c in t):
+        polys.append((fid, ontology, layer, area_du, g, fname))
+
+    # Filter labels: drop empty / numeric / level annotations.
+    candidates: list[tuple[int, str, str, Point]] = []
+    for tid, text, x, y in (
+        (r[0], r[1], r[2], r[3]) for r in text_rows
+    ):
+        raw = (text or "").strip()
+        if not raw:
             continue
-        candidates.append((t, Point(float(x), float(y))))
+        if _LEVEL_RE.fullmatch(raw.replace(" ", "")):
+            continue
+        if all((c.isdigit() or c in ".+-") for c in raw):
+            continue
+        norm = " ".join(raw.split()).lower()
+        candidates.append((tid, raw, norm, Point(float(x), float(y))))
     if not candidates:
         return
 
+    # Allocate label-row ids from the existing max + 1.
+    next_lid_row = con.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM feature_labels"
+    ).fetchone()
+    next_lid = int(next_lid_row[0]) + 1 if next_lid_row else 1
+
+    # Track best-scoring label per feature so we can mirror it to features.name.
+    best_for_feature: dict[str, tuple[float, str]] = {}
+    # Track ontology promotions so we apply them once (highest-conf hint wins).
+    promote_for_feature: dict[str, tuple[float, str, str]] = {}
+
     nameable = ("landscape.", "building.", "site.")
-    for fid, ontology, blob in feat_rows:
-        if not ontology or not ontology.startswith(nameable):
+
+    for tid, raw, norm, pt in candidates:
+        # Find every polygon containing this point.
+        containers: list[tuple[float, str, str | None]] = []
+        for fid, ontology, layer, area_du, geom, _fname in polys:
+            if geom.contains(pt):
+                a = float(area_du) if area_du is not None else float(geom.area)
+                containers.append((a, fid, ontology))
+        if not containers:
             continue
-        try:
-            poly = shp_wkb.loads(bytes(blob))
-        except Exception:
+        containers.sort(key=lambda r: r[0])  # smallest first
+
+        hint = onto.classify_label(norm)
+
+        for idx, (area, fid, fontology) in enumerate(containers):
+            relation = "inside" if idx == 0 else "enclosing"
+            base = 0.9 if idx == 0 else 0.5
+            compat = 1.0
+            if hint is not None:
+                if not fontology:
+                    # Unmapped polygon — hint is a strong signal.
+                    compat = 1.1
+                    # Schedule a promotion (smallest container, top hint).
+                    if relation == "inside":
+                        cur = promote_for_feature.get(fid)
+                        if cur is None or hint.confidence > cur[0]:
+                            promote_for_feature[fid] = (
+                                hint.confidence, hint.ontology, hint.rule,
+                            )
+                elif _ontology_compatible(fontology, hint.ontology):
+                    compat = 1.2
+                else:
+                    compat = 0.8
+            score = min(1.0, base * compat)
+            rule = (
+                f"label-inside-smallest{'+hint' if hint else ''}"
+                if relation == "inside"
+                else f"label-enclosing{'+hint' if hint else ''}"
+            )
+            con.execute(
+                "INSERT INTO feature_labels VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    next_lid, fid, tid, raw, norm,
+                    relation, 0.0, float(score), rule,
+                ],
+            )
+            next_lid += 1
+            con.execute(
+                "INSERT INTO ontology_log VALUES (?, ?, ?, ?, ?, ?)",
+                ["feature", fid, rule, fontology, float(score), raw],
+            )
+            # Mirror the top-scoring label of nameable features to features.name.
+            if relation == "inside" and (fontology or "").startswith(nameable):
+                cur = best_for_feature.get(fid)
+                if cur is None or score > cur[0]:
+                    best_for_feature[fid] = (score, raw)
+
+    # Apply ontology promotions for unmapped polygons that captured a hint.
+    for fid, (conf, ont, rule_pat) in promote_for_feature.items():
+        # Refresh feature ontology only if still NULL (other passes may have
+        # filled it in the meantime; leave those alone).
+        row = con.execute(
+            "SELECT ontology FROM features WHERE id = ?", [fid]
+        ).fetchone()
+        if not row or row[0]:
             continue
-        inside: list[tuple[float, str]] = []
-        for txt, pt in candidates:
-            if poly.contains(pt):
-                inside.append((poly.centroid.distance(pt), txt))
-        if inside:
-            inside.sort()
-            con.execute("UPDATE features SET name = ? WHERE id = ?", [inside[0][1], fid])
+        evidence = [{
+            "rule": "label-hint",
+            "label_pattern": rule_pat,
+            "confidence": conf,
+        }]
+        con.execute(
+            """
+            UPDATE features
+            SET ontology = ?, confidence = ?, evidence = ?
+            WHERE id = ?
+            """,
+            [ont, float(conf), json.dumps(evidence), fid],
+        )
+        con.execute(
+            "INSERT INTO ontology_log VALUES (?, ?, ?, ?, ?, ?)",
+            ["feature", fid, "label-hint", ont, float(conf), rule_pat],
+        )
+        # Promoted polygons are nameable — mirror their inside-label too.
+        if fid not in best_for_feature:
+            row = con.execute(
+                """
+                SELECT text, confidence FROM feature_labels
+                WHERE feature_id = ? AND relation = 'inside'
+                ORDER BY confidence DESC
+                LIMIT 1
+                """,
+                [fid],
+            ).fetchone()
+            if row:
+                best_for_feature[fid] = (float(row[1] or 0.0), row[0])
+
+    # Mirror best label → features.name.
+    for fid, (_score, name) in best_for_feature.items():
+        con.execute(
+            "UPDATE features SET name = ? WHERE id = ? AND name IS NULL",
+            [name, fid],
+        )
+
+
+def _ontology_compatible(a: str | None, b: str | None) -> bool:
+    """Two ontology strings are *compatible* if one is a prefix of the other,
+    or they share their first dotted segment (e.g. ``building.footprint``
+    vs ``building.outbuilding``).
+    """
+    if not a or not b:
+        return False
+    if a == b or a.startswith(b + ".") or b.startswith(a + "."):
+        return True
+    return a.split(".", 1)[0] == b.split(".", 1)[0]
+
+
+def _drop_unpromoted_pending_features(con) -> None:
+    """Remove polygons emitted as pending (unmapped layer + no label hint).
+
+    Pending rows whose ontology stayed NULL after the labelling pass would
+    otherwise pollute ``features_list`` with anonymous polygons.  We delete
+    them and any related rows in ``feature_labels`` / ``ontology_log``.
+    """
+    pending = con.execute(
+        """
+        SELECT id FROM features
+        WHERE ontology IS NULL
+        """
+    ).fetchall()
+    if not pending:
+        return
+    ids = [r[0] for r in pending]
+    placeholders = ", ".join(["?"] * len(ids))
+    con.execute(
+        f"DELETE FROM feature_labels WHERE feature_id IN ({placeholders})",
+        ids,
+    )
+    con.execute(
+        f"DELETE FROM ontology_log WHERE target_id IN ({placeholders})",
+        ids,
+    )
+    con.execute(
+        f"DELETE FROM features WHERE id IN ({placeholders})",
+        ids,
+    )
 
 
 def _dedupe_tree_features(con) -> None:

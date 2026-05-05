@@ -39,7 +39,8 @@ Pick the first that applies:
    - `area`, `boundary`
    - `elevation_max_tool`, `elevation_min_tool`, `elevation_at_tool`,
      `elevation_profile_tool`
-   - `nearest_tool`, `topology_adjacent_tool`, `label_search_tool`
+   - `nearest_tool`, `topology_adjacent_tool`, `label_search_tool`,
+     `resolve_subject_tool`
    - `garden_tool`, `trees_tool`
    - `plan_tool`, `explain_tool`
 
@@ -66,19 +67,25 @@ For every CAD question, follow this loop:
      to be clever.
 2. **Orient.** Run `info` once and then `features_list` (no filter) so you
    know what's actually in the drawing before answering.
-3. **Plan, then call.** For complex questions, call `plan_tool` /
+3. **Resolve named subjects.** When the user names a thing ("the Shed",
+   "front lawn", "main house") rather than a feature id, **always call
+   `resolve_subject_tool` (or `cadq resolve <query>`) first** and use the
+   returned `best` feature id for downstream calls. If `ambiguous` is
+   true, present the top matches and ask which one was meant — do not
+   silently pick.
+4. **Plan, then call.** For complex questions, call `plan_tool` /
    `cadq plan "<question>"` first — it returns a suggested sequence of cadq
    tools without executing anything. Use that as a checklist.
-4. **Cite evidence.** Each feature carries `evidence` (handle, layer, rule,
+5. **Cite evidence.** Each feature carries `evidence` (handle, layer, rule,
    confidence). Quote the relevant fields when stating an answer; if the
    user pushes back, run `explain_tool` / `cadq explain <id>` to show the
    classification trail.
-5. **Respect units.** `info` returns `units_name` and `units_to_m`. Areas
+6. **Respect units.** `info` returns `units_name` and `units_to_m`. Areas
    are reported in both drawing units (`area_du`) and m² (`area_m2`); use m²
    when the drawing has real-world units, otherwise drawing units.
    Many UK surveys ship with `units_name="unitless"` but the geometry is
    actually metres — flag that to the user, don't guess.
-6. **Refuse to invent.** If a tool returns no data (e.g. no contours, no
+7. **Refuse to invent.** If a tool returns no data (e.g. no contours, no
    matching features), say so explicitly. Do not estimate.
 
 ## Recipes for the canonical questions
@@ -154,6 +161,36 @@ cadq features list --type landscape.softscape.tree --geom-kind polygon
 cadq features list --type landscape.softscape.tree --geom-kind point
 ```
 
+### "What is the area of the Shed?" / "How big is the front lawn?"
+
+Name-bearing questions go through the resolver first:
+
+```
+resolve_subject_tool query="Shed"          # MCP
+cadq resolve "Shed"                         # CLI
+# then:
+area feature_id=<best from previous step>
+```
+
+The resolver returns ranked candidates with `score`, `match_kind` (one of
+`exact_label`, `substring_label`, `exact_name`, `substring_name`,
+`ontology_hint`), and per-binding `evidence`. It uses three signals:
+
+- **Smallest enclosing polygon.** When a label like "SHED" sits inside
+  multiple nested polygons (site ⊃ building ⊃ outbuilding) the *smallest*
+  container wins — that's the polygon the label is referring to.
+- **Ontology compatibility.** If the query matches a `label_hints` rule
+  (Shed → `building.outbuilding`, Lawn → `landscape.softscape.lawn`, etc.)
+  candidates whose ontology agrees are boosted; conflicting ones are
+  demoted but still returned as alternatives.
+- **Ontology-only fallback.** If no label or name matches but the query
+  hits a `label_hints` rule, the resolver returns every feature whose
+  ontology is compatible (e.g. "a building" → all `building.*` features).
+
+**Disambiguation contract:** when `ambiguous` is `true` (top two scores
+within 10%), do **not** commit to a feature — present `matches[0]` and
+`matches[1]` to the user and ask which one they meant.
+
 ### "What is the boundary of the driveway?"
 
 ```
@@ -178,8 +215,12 @@ topology_adjacent_tool feature_id="lawn-1" tolerance=0.001
 label_search_tool pattern="front*"
 ```
 
-Returns `(text, layer, x, y)` rows. Combine with `features_list` to map a
-label back to the feature it sits inside.
+Returns `(text, layer, x, y, containing_feature)` rows. The
+`containing_feature` field is the smallest polygon the label sits inside
+(with its `feature_id`, `ontology`, and `area_m2`) so you can answer
+"area of the thing labelled X?" without a separate point-in-polygon
+step. For natural-language subjects ("the Shed") prefer
+`resolve_subject_tool` — it adds ontology-hint scoring and ranking.
 
 ### "How steep is the driveway?"
 

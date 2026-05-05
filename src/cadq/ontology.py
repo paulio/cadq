@@ -66,10 +66,12 @@ class Ontology:
         rules: list[Rule],
         hatch_hints: dict[str, str],
         block_rules: list[Rule] | None = None,
+        label_hints: list[Rule] | None = None,
     ) -> None:
         self.rules = rules
         self.hatch_hints = {k.upper(): v for k, v in hatch_hints.items()}
         self.block_rules = block_rules or []
+        self.label_hints = label_hints or []
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Ontology":
@@ -96,8 +98,23 @@ class Ontology:
                     confidence=float(r.get("confidence", 0.5)),
                 )
             )
+        label_hints: list[Rule] = []
+        for r in data.get("label_hints", []) or []:
+            label_hints.append(
+                Rule(
+                    pattern=re.compile(r["pattern"], re.IGNORECASE),
+                    raw_pattern=r["pattern"],
+                    ontology=r["ontology"],
+                    confidence=float(r.get("confidence", 0.5)),
+                )
+            )
         hints = data.get("hatch_hints", {}) or {}
-        return cls(rules=rules, hatch_hints=hints, block_rules=block_rules)
+        return cls(
+            rules=rules,
+            hatch_hints=hints,
+            block_rules=block_rules,
+            label_hints=label_hints,
+        )
 
     def classify_layer(self, layer_name: str) -> Match | None:
         """Return the best-matching ontology entry for a layer name."""
@@ -124,5 +141,19 @@ class Ontology:
         target = _tokenize(block_name)
         for rule in self.block_rules:
             if rule.pattern.search(target):
+                return Match(rule.ontology, rule.confidence, rule.raw_pattern)
+        return None
+
+    def classify_label(self, text: str) -> Match | None:
+        """Return the best-matching ontology hint for a free-text label.
+
+        The text is matched as-is (case-insensitive); callers should pass
+        the *normalised* form (lowercase, stripped, single-spaced) so the
+        anchored ``^...$`` patterns in the YAML behave predictably.
+        """
+        if not text:
+            return None
+        for rule in self.label_hints:
+            if rule.pattern.search(text):
                 return Match(rule.ontology, rule.confidence, rule.raw_pattern)
         return None

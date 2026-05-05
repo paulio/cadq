@@ -130,6 +130,54 @@ rules:
     ontology: annotation.grid
     confidence: 0.7
 
+# Label-text → ontology hints.  When a text label is bound to a polygon
+# feature, these patterns provide an *ontology-compatibility* signal:
+#
+#   - if the polygon's existing ontology starts with the hinted prefix
+#     (or is a sibling under a common parent), the binding score is
+#     boosted (multiplier 1.2).
+#   - if the hint conflicts with the polygon's ontology, the binding is
+#     demoted (multiplier 0.8) but kept as an alternative.
+#   - if the polygon has *no* ontology yet, it is promoted to the hinted
+#     value with the listed confidence (rule = 'label-hint').
+#
+# Patterns are matched case-insensitively against the *normalised* label
+# (lowercase, single-spaced, leading/trailing whitespace stripped).
+label_hints:
+  - pattern: '^(shed|outbuilding|store|garden\s*room|workshop|garage)$'
+    ontology: building.outbuilding
+    confidence: 0.8
+  - pattern: '^(house|dwelling|residence|home|main\s*house)$'
+    ontology: building.dwelling
+    confidence: 0.85
+  - pattern: '^(building|footprint)$'
+    ontology: building.footprint
+    confidence: 0.7
+  - pattern: '^(patio|terrace|deck)$'
+    ontology: landscape.hardscape.patio
+    confidence: 0.85
+  - pattern: '^(driveway|drive)$'
+    ontology: landscape.hardscape.driveway
+    confidence: 0.85
+  - pattern: '^(paved|paving|path|footpath|walk(way)?)$'
+    ontology: landscape.hardscape.path
+    confidence: 0.75
+  - pattern: '^(road|carriageway)$'
+    ontology: landscape.hardscape.road
+    confidence: 0.8
+  - pattern: '^(lawn|grass|turf|front\s*lawn|back\s*lawn|rear\s*lawn)$'
+    ontology: landscape.softscape.lawn
+    confidence: 0.85
+  - pattern: '^(pond|pool|lake|water)$'
+    ontology: landscape.water
+    confidence: 0.8
+  - pattern: '^(hedge|hedging)$'
+    ontology: landscape.softscape.hedge
+    confidence: 0.85
+  - pattern: '^(bushes?|shrubs?|planting|bed|border)$'
+    ontology: landscape.softscape.shrub
+    confidence: 0.75
+
 # Hatch-pattern → ontology hints.  Used as a secondary signal when a closed
 # region's layer name is ambiguous.
 hatch_hints:

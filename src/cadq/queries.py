@@ -12,6 +12,7 @@ from shapely.geometry import Point, mapping
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize, unary_union
 
+from cadq.ontology import Ontology
 from cadq.store import connect
 
 
@@ -437,6 +438,11 @@ def label_search(cache: Path, pattern: str) -> list[dict[str, Any]]:
     """Glob-ish search over text labels in the drawing.
 
     The pattern is converted to a SQL ILIKE: ``*`` → ``%``, ``?`` → ``_``.
+
+    Each row also carries the *smallest enclosing feature* (if any) so the
+    caller can answer "area of the X?" with a single follow-up call.  The
+    ``containing_feature`` field is ``None`` when the label sits outside
+    every polygon feature.
     """
     sql_pat = pattern.replace("*", "%").replace("?", "_")
     if "%" not in sql_pat and "_" not in sql_pat:
@@ -452,15 +458,238 @@ def label_search(cache: Path, pattern: str) -> list[dict[str, Any]]:
             """,
             [sql_pat],
         ).fetchall()
+        # Pre-fetch all bindings keyed by text_id; pick the smallest-enclosing.
+        bindings = con.execute(
+            """
+            SELECT fl.text_id, fl.feature_id, fl.relation, fl.confidence,
+                   f.ontology, f.area_m2, f.layer
+            FROM feature_labels fl
+            JOIN features f ON f.id = fl.feature_id
+            WHERE fl.relation = 'inside'
+            """
+        ).fetchall()
     finally:
         con.close()
+    by_tid: dict[int, dict[str, Any]] = {}
+    for tid, fid, relation, conf, ontology, area_m2, layer in bindings:
+        # If multiple 'inside' rows exist for the same text (shouldn't, but
+        # defensive) keep the highest-confidence one.
+        existing = by_tid.get(int(tid))
+        if existing is None or float(conf or 0) > float(existing["confidence"] or 0):
+            by_tid[int(tid)] = {
+                "feature_id": fid,
+                "ontology": ontology,
+                "area_m2": area_m2,
+                "layer": layer,
+                "relation": relation,
+                "confidence": conf,
+            }
     return [
         {
             "id": r[0], "text": r[1], "layer": r[2],
             "x": r[3], "y": r[4], "z": r[5], "kind": r[6],
+            "containing_feature": by_tid.get(int(r[0])),
         }
         for r in rows
     ]
+
+
+# --- subject resolver ------------------------------------------------------
+
+
+_RESOLVER_AMBIGUITY_THRESHOLD = 0.10  # second-best within 10% of best ⇒ ambiguous
+
+
+def _normalise_query(q: str) -> str:
+    return " ".join((q or "").split()).lower()
+
+
+def resolve_subject(
+    cache: Path,
+    query: str,
+    *,
+    rules: str | Path | None = None,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """Map a natural-language subject ("the Shed", "front lawn") to one or
+    more candidate features.
+
+    Resolution order, highest-scoring match wins:
+
+    1. **Exact label** match against a polygon feature's bound text
+       (``feature_labels.text_norm``) where the label sits *inside* the
+       polygon. Score 0.95.
+    2. **Exact name** match against ``features.name``. Score 0.95.
+    3. **Substring label** match (query ⊆ label or vice versa). Score 0.7.
+    4. **Ontology hint**: if the query matches a ``label_hints`` rule,
+       return all polygon features whose ontology is compatible with the
+       hinted ontology. Score 0.5.
+
+    The result includes ``ambiguous=True`` when the second-best score is
+    within 10% of the best — the caller (or the AI harness) should ask
+    the user to disambiguate rather than commit silently.
+
+    Returns ``{query, normalised, matches: [...], best, ambiguous, note}``.
+    Each match carries ``feature_id, ontology, name, area_m2, layer,
+    score, match_kind, evidence``.
+    """
+    norm = _normalise_query(query)
+    if not norm:
+        return {
+            "query": query, "normalised": "", "matches": [],
+            "best": None, "ambiguous": False,
+            "note": "empty query",
+        }
+
+    con = _open(cache)
+    try:
+        # 1 + 3: label-based matches via feature_labels.
+        label_rows = con.execute(
+            """
+            SELECT fl.feature_id, fl.text, fl.text_norm, fl.relation,
+                   fl.confidence, fl.rule,
+                   f.ontology, f.name, f.area_m2, f.layer, f.geom_kind
+            FROM feature_labels fl
+            JOIN features f ON f.id = fl.feature_id
+            WHERE fl.relation IN ('inside', 'enclosing')
+            """
+        ).fetchall()
+        # 2: features.name direct matches.
+        name_rows = con.execute(
+            """
+            SELECT id, ontology, name, area_m2, layer, geom_kind
+            FROM features
+            WHERE name IS NOT NULL
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    matches: dict[str, dict[str, Any]] = {}
+
+    def _record(fid: str, score: float, kind: str, evidence: dict[str, Any],
+                ontology: str | None, name: str | None,
+                area_m2: float | None, layer: str | None,
+                geom_kind: str | None) -> None:
+        existing = matches.get(fid)
+        if existing is None or score > existing["score"]:
+            matches[fid] = {
+                "feature_id": fid,
+                "ontology": ontology,
+                "name": name,
+                "area_m2": area_m2,
+                "layer": layer,
+                "geom_kind": geom_kind,
+                "score": score,
+                "match_kind": kind,
+                "evidence": [evidence],
+            }
+        else:
+            existing["evidence"].append(evidence)
+
+    # Pass 1 + 3: label-based.
+    for (fid, text, text_norm, relation, conf, rule,
+         ontology, name, area_m2, layer, geom_kind) in label_rows:
+        if not text_norm:
+            continue
+        if text_norm == norm:
+            base = 0.95 if relation == "inside" else 0.7
+        elif norm in text_norm or text_norm in norm:
+            # Word-boundary check: avoid "shed" matching "shed-end" too
+            # eagerly when the label is wildly different in length.
+            ratio = min(len(norm), len(text_norm)) / max(len(norm), len(text_norm))
+            if ratio < 0.4:
+                continue
+            base = 0.7 if relation == "inside" else 0.5
+        else:
+            continue
+        score = float(min(1.0, base * (float(conf) if conf is not None else 1.0)))
+        _record(
+            fid, score,
+            "exact_label" if text_norm == norm else "substring_label",
+            {"label": text, "relation": relation, "binding_rule": rule,
+             "binding_confidence": conf},
+            ontology, name, area_m2, layer, geom_kind,
+        )
+
+    # Pass 2: features.name (covers historic name set without label table,
+    # and synthetic names from block_name).
+    for fid, ontology, name, area_m2, layer, geom_kind in name_rows:
+        nname = _normalise_query(name)
+        if not nname:
+            continue
+        if nname == norm:
+            score, kind = 0.95, "exact_name"
+        elif norm in nname or nname in norm:
+            ratio = min(len(norm), len(nname)) / max(len(norm), len(nname))
+            if ratio < 0.4:
+                continue
+            score, kind = 0.7, "substring_name"
+        else:
+            continue
+        _record(
+            fid, score, kind,
+            {"name": name, "binding_rule": "features.name"},
+            ontology, name, area_m2, layer, geom_kind,
+        )
+
+    # Pass 4: ontology-hint fallback.
+    if not matches:
+        try:
+            onto = Ontology.load(rules)
+        except Exception:
+            onto = None
+        hint = onto.classify_label(norm) if onto else None
+        if hint is not None:
+            con = _open(cache)
+            try:
+                hint_rows = con.execute(
+                    """
+                    SELECT id, ontology, name, area_m2, layer, geom_kind
+                    FROM features
+                    WHERE ontology = ? OR ontology LIKE ?
+                    """,
+                    [hint.ontology, hint.ontology + ".%"],
+                ).fetchall()
+            finally:
+                con.close()
+            for fid, ontology, name, area_m2, layer, geom_kind in hint_rows:
+                _record(
+                    fid, float(0.5 * hint.confidence), "ontology_hint",
+                    {"hint_ontology": hint.ontology,
+                     "hint_pattern": hint.rule,
+                     "hint_confidence": hint.confidence},
+                    ontology, name, area_m2, layer, geom_kind,
+                )
+
+    ranked = sorted(matches.values(), key=lambda r: r["score"], reverse=True)
+    ranked = ranked[: max(1, limit)] if ranked else ranked
+    best = ranked[0]["feature_id"] if ranked else None
+    ambiguous = (
+        len(ranked) >= 2
+        and ranked[0]["score"] - ranked[1]["score"] <= _RESOLVER_AMBIGUITY_THRESHOLD
+    )
+
+    note = None
+    if not ranked:
+        note = (
+            "No feature matched. Try `label_search` for free-text hits, "
+            "or `features_list` to inspect the available ontologies."
+        )
+    elif ambiguous:
+        note = (
+            "Multiple candidates scored within 10%. Ask the user which "
+            "one they meant (or pass the chosen `feature_id` directly)."
+        )
+
+    return {
+        "query": query,
+        "normalised": norm,
+        "matches": ranked,
+        "best": best,
+        "ambiguous": ambiguous,
+        "note": note,
+    }
 
 
 # --- elevation profile ----------------------------------------------------
