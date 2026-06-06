@@ -131,20 +131,32 @@ After parsing the DXF with `ezdxf`, ingest runs these passes in order:
 3. **Hatch features** (with hatch-pattern hints).
 4. **Block insert features** (point geometry: trees, manholes, etc.).
 5. **Polygonize pass** — recover regions from open edge-line networks
-   (e.g. a driveway drawn as four lines instead of a closed polyline).
+   on the *same* layer (e.g. a driveway drawn as four lines instead of
+   a closed polyline).
 6. **Line features** for contours, boundaries, roof lines.
 7. **Spot elevations** from text + block attributes (`RL 12.34`, `FFL`,
    `IL`, `+`/`-` levels).
-8. **Label binding** — every text label is bound to *all* polygons that
+8. **Label-driven cross-layer polygonize** — for **every** non-numeric
+   text label not already inside a tight polygon, collect every
+   line/polyline within the label cluster's bbox *regardless of layer*,
+   run `unary_union → polygonize` (with a 0.1 drawing-unit `snap` fallback
+   to bridge tiny endpoint gaps), and emit the smallest containing ring
+   as a feature. Inner buildings / hardscape / water are subtracted
+   automatically. Labels matching a `label_hints` rule get the hinted
+   ontology; labels the YAML doesn't know get the placeholder ontology
+   `region.unclassified` (with `evidence.rule = 'label-driven-polygonize-unclassified'`)
+   so the AI harness can still find the polygon and either accept it or
+   call `reclassify` to commit a real ontology.
+9. **Label binding** — every text label is bound to *all* polygons that
    contain it, ranked by smallest-enclosing-first and scored against
    ontology hints. Bindings are stored in the `feature_labels` table.
    The top-scoring inside-label is mirrored to `features.name`. Polygons
    on unmapped layers that capture a strongly-hinted label (e.g. a polygon
    labelled `Pond`) are *promoted* to the hinted ontology
    (`landscape.water`); unpromoted pending polygons are dropped.
-9. **Tree de-duplication** — trunk point inside canopy polygon is
-   collapsed; canopy wins, evidence is merged with `merge_rule:
-   trunk-in-canopy`.
+10. **Tree de-duplication** — trunk point inside canopy polygon is
+    collapsed; canopy wins, evidence is merged with `merge_rule:
+    trunk-in-canopy`.
 
 Every classification is logged to `ontology_log` so `cadq explain` can
 show you *why*.
@@ -168,6 +180,29 @@ working together:
   layer that captures a strongly-hinted label is promoted to the hinted
   ontology with `evidence.rule = 'label-hint'` — useful for surveys whose
   layer naming doesn't match any default rule.
+- **Label-driven cross-layer polygonize.** When the boundary of a region
+  (e.g. grass / patio / pond) is composed of edges from *different*
+  layers — conifer hedge on one side, paved edge on another, building
+  wall on a third — the per-layer polygonize pass can't see it. The
+  cross-layer pass takes every line/polyline near the label, runs
+  `unary_union → polygonize` (with a 0.1 drawing-unit snap fallback for
+  surveys with tiny gaps between endpoints), keeps the smallest ring
+  containing the label, and subtracts any inner built features. The
+  resulting feature carries `evidence.rule = 'label-driven-polygonize'`
+  and lists every layer that contributed in `evidence.layers_used`.
+- **Unknown vocabulary** is *not* a hard requirement. The cross-layer
+  pass runs for every non-numeric label, so a word the YAML doesn't
+  know (e.g. `MACADAM`, `DECKING`, `COBBLES`) still produces a polygon
+  — just with the placeholder ontology `region.unclassified`. The AI
+  harness can:
+  - call `resolve_subject(query, ontology_hint="landscape.hardscape.road")`
+    to bias scoring with an LLM-inferred ontology without editing the
+    YAML, or
+  - call `reclassify_feature(feature_id, ontology, confidence, note)`
+    to commit a stable ontology to the polygon (the previous
+    classification is preserved in `evidence` and `ontology_log`).
+  - use `labels_unbound` to enumerate texts that aren't inside any
+    polygon — useful for sweeping a drawing's vocabulary up front.
 
 The `cadq resolve <query>` command (and `resolve_subject_tool` MCP tool)
 turns this into a one-shot lookup:
@@ -243,13 +278,17 @@ Resolution order (first hit wins):
 
 The smoke suite builds an in-memory DXF (lawn, driveway-by-edge-lines,
 contours, RL spot levels, tree trunk inside canopy, manhole, site
-boundary, a building polygon labelled "SHED" nested inside the site, and
-a `Pond`-labelled polygon on an unmapped layer) and exercises the full
-pipeline end-to-end. **28 tests** cover classification, polygonize,
-label binding (smallest-enclosing, ontology hints, label-hint
-promotion), subject resolution, tree de-dup, garden derivation,
-elevation queries, topology, plan/explain, and PascalCase + survey-style
-layer recognition.
+boundary, a building polygon labelled "SHED" nested inside the site, a
+`Pond`-labelled polygon on an unmapped layer, a `GRASS` region whose
+boundary is split across three different layers, and a cross-layer
+`MACADAM` region using vocabulary the YAML doesn't know) and exercises
+the full pipeline end-to-end. **33 tests** cover classification,
+polygonize (per-layer and cross-layer for both known and unknown
+vocabulary), label binding (smallest-enclosing, ontology hints, label-
+hint promotion), unbound-label discovery, subject resolution with
+caller-supplied ontology hints, feature reclassification, tree de-dup,
+garden derivation, elevation queries, topology, plan/explain, and
+PascalCase + survey-style layer recognition.
 
 ## Status
 

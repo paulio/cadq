@@ -96,7 +96,7 @@ rules:
     ontology: landscape.hardscape.patio
     confidence: 0.8
 
-  - pattern: '(^|[-_])(road|carriageway|kerb|curb)([-_]|$)'
+  - pattern: '(^|[-_])(road|carriageway|kerb|curb|tarmac|asphalt|bitmac)([-_]|$)'
     ontology: landscape.hardscape.road
     confidence: 0.75
 
@@ -162,7 +162,7 @@ label_hints:
   - pattern: '^(paved|paving|path|footpath|walk(way)?)$'
     ontology: landscape.hardscape.path
     confidence: 0.75
-  - pattern: '^(road|carriageway)$'
+  - pattern: '^(road|carriageway|tarmac(\s+road)?|tarmaced|asphalt|asphalted|bitmac|blacktop)$'
     ontology: landscape.hardscape.road
     confidence: 0.8
   - pattern: '^(lawn|grass|turf|front\s*lawn|back\s*lawn|rear\s*lawn)$'

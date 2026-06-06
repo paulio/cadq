@@ -45,10 +45,12 @@ from cadq.queries import (
     get_feature,
     info as info_drawing,
     label_search,
+    labels_unbound,
     list_features,
     list_layers,
     nearest_features,
     plan as plan_query,
+    reclassify_feature,
     resolve_subject,
 )
 from cadq.store import find_default_cache
@@ -235,7 +237,11 @@ def label_search_tool(pattern: str) -> list[dict[str, Any]]:
 
 
 @server.tool()
-def resolve_subject_tool(query: str, limit: int = 5) -> dict[str, Any]:
+def resolve_subject_tool(
+    query: str,
+    limit: int = 5,
+    ontology_hint: str | None = None,
+) -> dict[str, Any]:
     """Resolve a natural-language subject ("the Shed", "front lawn") to one
     or more candidate feature ids.
 
@@ -243,8 +249,52 @@ def resolve_subject_tool(query: str, limit: int = 5) -> dict[str, Any]:
     "boundary of Y", "how big is Z"). Pass the returned ``best`` to
     ``area`` / ``boundary`` / ``nearest_tool``. If ``ambiguous`` is true,
     list the top matches to the user and ask which one they meant.
+
+    For vocabulary the YAML rules don't know (e.g. "macadam", "decking",
+    "shingle") supply ``ontology_hint`` directly so the resolver can
+    still apply ontology-compatibility scoring. Example:
+    ``resolve_subject_tool(query="macadam", ontology_hint="landscape.hardscape.road")``.
     """
-    return resolve_subject(_cache(), query, limit=limit)
+    return resolve_subject(
+        _cache(), query, limit=limit, ontology_hint=ontology_hint,
+    )
+
+
+@server.tool()
+def labels_unbound_tool(
+    min_count: int = 1, limit: int = 100,
+) -> list[dict[str, Any]]:
+    """List drawing texts that are NOT contained by any polygon feature.
+
+    Useful for discovering unrecognised vocabulary in the drawing
+    ("MACADAM", "DECKING", "COBBLES", …). The harness can then call
+    ``resolve_subject_tool(query=text, ontology_hint="...")`` with an
+    LLM-inferred ontology to find the matching region without changing
+    the YAML rules file.
+    """
+    return labels_unbound(_cache(), min_count=min_count, limit=limit)
+
+
+@server.tool()
+def reclassify_tool(
+    feature_id: str,
+    ontology: str,
+    confidence: float | None = None,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    """Commit a new ontology to a feature.
+
+    Designed for the harness's LLM: when ``resolve_subject`` returns a
+    ``region.unclassified`` polygon for an unknown vocabulary word and
+    the LLM has reasoned out the proper ontology (e.g. macadam = road),
+    call this to pin a stable ontology onto the feature so subsequent
+    queries see it.  The previous classification is preserved in
+    ``ontology_log`` and the feature's ``evidence`` array.
+    """
+    return reclassify_feature(
+        _cache(), feature_id, ontology,
+        confidence=confidence, note=note,
+    )
 
 
 @server.tool()

@@ -32,7 +32,7 @@ from ezdxf.entities import DXFEntity
 from shapely import wkb as shp_wkb
 from shapely.geometry import LineString, Point, Polygon, mapping  # noqa: F401
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import polygonize, unary_union
+from shapely.ops import polygonize, snap, unary_union
 
 from cadq import config as user_config
 from cadq.ontology import Match, Ontology
@@ -291,6 +291,7 @@ def ingest(
         _build_features_from_polygonize(con, doc, onto, counters)
         _build_line_features(con, doc, onto, counters)
         _extract_spot_elevations(con, doc, onto, counters)
+        _build_features_from_label_driven_polygonize(con, onto, counters)
         _label_features_from_text(con, onto)
         _drop_unpromoted_pending_features(con)
         _dedupe_tree_features(con)
@@ -931,6 +932,360 @@ def _build_line_features(con, doc, onto: Ontology, counters: _Counters) -> None:
         )
 
 
+# Layers we *exclude* from cross-layer polygonization. These are either
+# annotation/control layers (whose lines aren't real boundaries) or layers
+# that already produced their own features (so we don't reuse their
+# exteriors as cross-layer fragments).
+_LDP_LAYER_BLACKLIST_SUBSTRINGS = (
+    "viewport", "grid", "north", "format", "legend",
+    "control", "defpoint", "text", "anno",
+    "level",            # spot-elevation tick marks etc.
+    "slope",
+)
+
+
+# Ontologies whose existing polygon features should be subtracted from a
+# label-driven polygon (so a grass region with a path through it doesn't
+# include the path / building / pond etc.).
+_LDP_SUBTRACT_PREFIXES = (
+    "building.",
+    "landscape.hardscape.",
+    "landscape.water",
+    "services.drainage.manhole",
+)
+
+
+def _build_features_from_label_driven_polygonize(
+    con, onto: Ontology, counters: _Counters,
+) -> None:
+    """Reconstruct polygons for text labels whose boundary spans multiple
+    layers (the per-layer polygonize pass can't see those).
+
+    The pass runs for **every** non-numeric label, not just labels that
+    match a ``label_hints`` rule.  This decouples geometry recovery from
+    vocabulary: a label like ``MACADAM`` or ``CREEPING THYME`` still gets
+    a polygon, just with the placeholder ontology ``region.unclassified``
+    so the AI harness can see it via ``resolve_subject`` and either
+    accept it as the answer or call ``reclassify`` to commit a real
+    ontology.
+
+    For each cluster of co-named labels:
+
+    1. Take the bbox of all label points sharing that normalised text,
+       expand it generously, and collect every line / polyline entity
+       within it (regardless of layer, minus an annotation blacklist).
+    2. Run ``unary_union → polygonize`` on the collected linework, with a
+       ~10 cm ``snap`` fallback to bridge small endpoint gaps.
+    3. Keep rings that contain at least one of the label points; pick the
+       smallest such ring per label.
+    4. Subtract any inner ``building.*``, ``landscape.hardscape.*`` etc.
+       polygons so the resulting region excludes paths / buildings.
+    5. Emit the residual as a feature with the hinted ontology when the
+       label matches a hint, or ``region.unclassified`` otherwise.
+
+    Runs *before* ``_label_features_from_text`` so labels bind to the new
+    polygons through the normal flow.
+    """
+    units_to_m = _units_to_m(con)
+
+    # Group all texts by normalised label, dropping numeric and level texts.
+    text_rows = con.execute(
+        "SELECT id, text, x, y FROM texts"
+    ).fetchall()
+    if not text_rows:
+        return
+    by_norm: dict[str, list[tuple[int, str, float, float, Point]]] = {}
+    for tid, text, x, y in text_rows:
+        raw = (text or "").strip()
+        if not raw:
+            continue
+        if _LEVEL_RE.fullmatch(raw.replace(" ", "")):
+            continue
+        if all((c.isdigit() or c in ".+-") for c in raw):
+            continue
+        norm = " ".join(raw.split()).lower()
+        by_norm.setdefault(norm, []).append(
+            (int(tid), raw, float(x), float(y), Point(float(x), float(y)))
+        )
+    if not by_norm:
+        return
+
+    # Pre-fetch existing polygons; skip clusters whose label is already
+    # inside a polygon (the regular labelling pass will bind to it).
+    # When a label matches a `label_hints` rule we additionally require
+    # the existing container to be *ontology-compatible* with the hint —
+    # otherwise a 'GRASS' label sitting inside a site-boundary envelope
+    # would suppress the cross-layer reconstruction.
+    existing: list[tuple[BaseGeometry, str | None]] = []
+    for blob, ontology in con.execute(
+        "SELECT wkb, ontology FROM features WHERE geom_kind = 'polygon'"
+    ).fetchall():
+        try:
+            g = shp_wkb.loads(bytes(blob))
+        except Exception:
+            continue
+        if g.is_valid and not g.is_empty:
+            existing.append((g, ontology))
+    existing_polys: list[BaseGeometry] = [g for g, _ in existing]
+
+    for norm in list(by_norm.keys()):
+        labels = by_norm[norm]
+        hint = onto.classify_label(norm)
+        hint_ont = hint.ontology if hint else None
+        # Estimate the cluster's spatial extent.
+        xs = [p.x for *_r, p in labels]
+        ys = [p.y for *_r, p in labels]
+        cluster_extent = max(
+            max(xs) - min(xs),
+            max(ys) - min(ys),
+            1.0,
+        )
+        # Maximum area for an existing polygon to count as "already
+        # handles this cluster". Without this, an unhinted MACADAM label
+        # inside a 2275 m² SiteBdy envelope would suppress its real
+        # ~30 m² region. Use 50× the cluster bbox area as a generous cap.
+        tight_area_max = max(50.0 * (cluster_extent ** 2), 1.0)
+
+        already_handled = False
+        for *_rest, pt in labels:
+            for ep, eponto in existing:
+                if not ep.contains(pt):
+                    continue
+                if hint_ont is not None:
+                    # Hinted clusters: only ontology-compatible containers count.
+                    if _ontology_compatible(eponto, hint_ont):
+                        already_handled = True
+                        break
+                else:
+                    # Unhinted clusters: only "tight" containers count;
+                    # large enveloping polygons (site boundaries, etc.)
+                    # don't suppress reconstruction of the real region.
+                    if ep.area <= tight_area_max:
+                        already_handled = True
+                        break
+            if already_handled:
+                break
+        if already_handled:
+            del by_norm[norm]
+
+    if not by_norm:
+        return
+
+    # Cap the work: process at most this many distinct label texts per
+    # ingest, prioritising clusters with more occurrences (more likely
+    # to be a labelled region rather than stray annotation).
+    max_clusters = 200
+    if len(by_norm) > max_clusters:
+        sorted_norms = sorted(
+            by_norm.keys(), key=lambda k: len(by_norm[k]), reverse=True,
+        )
+        by_norm = {k: by_norm[k] for k in sorted_norms[:max_clusters]}
+
+    # Pre-fetch subtraction polygons once.
+    subtract_geoms: list[BaseGeometry] = []
+    for prefix in _LDP_SUBTRACT_PREFIXES:
+        like = prefix.rstrip(".") + "%"
+        for (blob,) in con.execute(
+            """
+            SELECT wkb FROM features
+            WHERE geom_kind = 'polygon' AND ontology LIKE ?
+            """,
+            [like],
+        ).fetchall():
+            try:
+                g = shp_wkb.loads(bytes(blob))
+            except Exception:
+                continue
+            if g.is_valid and not g.is_empty and g.area > 0:
+                subtract_geoms.append(g)
+
+    for norm, labels in by_norm.items():
+        hint = onto.classify_label(norm)
+        if hint is not None:
+            ontology_for_feature = hint.ontology
+            confidence_for_feature = max(0.4, hint.confidence - 0.25)
+            ontology_rule = "label-driven-polygonize"
+            label_pattern = hint.rule
+        else:
+            # Geometry without vocabulary: emit a placeholder ontology so
+            # the harness can see the polygon and (optionally) commit a
+            # real ontology via `reclassify`.
+            ontology_for_feature = "region.unclassified"
+            confidence_for_feature = 0.35
+            ontology_rule = "label-driven-polygonize-unclassified"
+            label_pattern = None
+        # Search bbox: union of label points expanded by max(extent, 5).
+        # A tighter expansion than 2× keeps clusters from spilling into
+        # neighbouring clusters' regions and producing duplicate rings.
+        xs = [lab[2] for lab in labels]
+        ys = [lab[3] for lab in labels]
+        minx, maxx = min(xs), max(xs)
+        miny, maxy = min(ys), max(ys)
+        dx = max(maxx - minx, 1.0)
+        dy = max(maxy - miny, 1.0)
+        margin = max(max(dx, dy), 5.0)
+        bx0, by0 = minx - margin, miny - margin
+        bx1, by1 = maxx + margin, maxy + margin
+
+        # Collect candidate boundary lines from any layer not in the
+        # annotation/control blacklist.
+        line_rows = con.execute(
+            """
+            SELECT layer, kind, wkb FROM entities
+            WHERE kind IN ('LINE', 'LWPOLYLINE', 'POLYLINE')
+              AND bbox_min_x <= ? AND bbox_max_x >= ?
+              AND bbox_min_y <= ? AND bbox_max_y >= ?
+            """,
+            [bx1, bx0, by1, by0],
+        ).fetchall()
+
+        lines: list[BaseGeometry] = []
+        layers_used: set[str] = set()
+        for layer, kind, blob in line_rows:
+            if not layer:
+                continue
+            lname = layer.lower()
+            if any(s in lname for s in _LDP_LAYER_BLACKLIST_SUBSTRINGS):
+                continue
+            try:
+                g = shp_wkb.loads(bytes(blob))
+            except Exception:
+                continue
+            if g.is_empty:
+                continue
+            if isinstance(g, Polygon):
+                lines.append(LineString(g.exterior.coords))
+            else:
+                lines.append(g)
+            layers_used.add(layer)
+
+        if len(lines) < 3 or len(lines) > 5000:
+            continue
+
+        # Try strict polygonize first; if no ring contains a label, retry
+        # with a snap tolerance to bridge small gaps where line endpoints
+        # don't quite meet (very common in surveys digitised by hand).
+        # Tolerance is set to ~10 cm in real-world distance.
+        tol = 0.1 / max(units_to_m, 1e-6)
+        polys: list[BaseGeometry] = []
+        used_snap = False
+        try:
+            merged = unary_union(lines)
+            polys = list(polygonize([merged]))
+        except Exception:
+            polys = []
+
+        def _any_contains(rings: list[BaseGeometry]) -> bool:
+            for ring in rings:
+                for _t, _r, _x, _y, p in labels:
+                    if ring.contains(p):
+                        return True
+            return False
+
+        if not _any_contains(polys):
+            try:
+                union0 = unary_union(lines)
+                snapped = [snap(ln, union0, tol) for ln in lines]
+                merged = unary_union(snapped)
+                polys = list(polygonize([merged]))
+                used_snap = True
+            except Exception:
+                continue
+
+        if not polys:
+            continue
+
+        # For each label, pick the smallest containing ring.
+        chosen_rings: dict[int, BaseGeometry] = {}
+        for tid, _raw, _x, _y, pt in labels:
+            containers = [p for p in polys if p.contains(pt)]
+            if not containers:
+                continue
+            best = min(containers, key=lambda p: p.area)
+            chosen_rings[id(best)] = best
+        if not chosen_rings:
+            continue
+
+        # Suppress rings substantially identical to existing features
+        # (including ones emitted earlier in this pass, so two label
+        # clusters whose search bboxes overlap don't produce duplicates).
+        # The test is symmetric — the new ring and the existing polygon
+        # must each cover ≥95% of the other; this stops a small ring
+        # being suppressed merely because it sits inside a much larger
+        # site-boundary polygon.
+        unique: list[BaseGeometry] = []
+        for poly in chosen_rings.values():
+            duplicate = False
+            for ep in existing_polys:
+                inter = poly.intersection(ep).area
+                if (
+                    inter >= 0.95 * poly.area
+                    and inter >= 0.95 * ep.area
+                ):
+                    duplicate = True
+                    break
+            if not duplicate:
+                unique.append(poly)
+        if not unique:
+            continue
+
+        # Subtract inner built features and emit one feature per residual.
+        for poly in unique:
+            residual: BaseGeometry = poly
+            for sg in subtract_geoms:
+                if poly.intersects(sg):
+                    try:
+                        residual = residual.difference(sg)
+                    except Exception:
+                        continue
+            if residual.is_empty or residual.area <= 0:
+                continue
+
+            if residual.geom_type == "MultiPolygon":
+                parts = [p for p in residual.geoms if p.area > 0]
+            elif residual.geom_type == "Polygon":
+                parts = [residual]
+            else:
+                parts = [
+                    p for p in getattr(residual, "geoms", [])
+                    if p.geom_type == "Polygon" and p.area > 0
+                ]
+
+            for part in parts:
+                area_du = float(part.area)
+                area_m2 = area_du * units_to_m * units_to_m
+                fid = _new_feature_id(con, ontology_for_feature, counters)
+                conf = confidence_for_feature
+                evidence = [{
+                    "rule": ontology_rule,
+                    "label_text": labels[0][1],
+                    "label_pattern": label_pattern,
+                    "source_lines": len(lines),
+                    "layers_used": sorted(layers_used),
+                    "snap_tolerance_du": tol if used_snap else 0.0,
+                    "confidence": conf,
+                }]
+                con.execute(
+                    """
+                    INSERT INTO features VALUES
+                    (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        fid, ontology_for_feature, None, None, "polygon",
+                        bytes(part.wkb), area_du, area_m2,
+                        None, None, None, None,
+                        conf, json.dumps(evidence),
+                    ],
+                )
+                con.execute(
+                    "INSERT INTO ontology_log VALUES (?, ?, ?, ?, ?, ?)",
+                    ["feature", fid, ontology_rule,
+                     ontology_for_feature, conf, labels[0][1]],
+                )
+                # Track for cross-cluster duplicate suppression.
+                existing_polys.append(part)
+
+
 def _label_features_from_text(con, onto: Ontology) -> None:
     """Bind text labels to polygon features and write `feature_labels` rows.
 
@@ -1010,7 +1365,7 @@ def _label_features_from_text(con, onto: Ontology) -> None:
     # Track ontology promotions so we apply them once (highest-conf hint wins).
     promote_for_feature: dict[str, tuple[float, str, str]] = {}
 
-    nameable = ("landscape.", "building.", "site.")
+    nameable = ("landscape.", "building.", "site.", "region.")
 
     for tid, raw, norm, pt in candidates:
         # Find every polygon containing this point.
@@ -1116,16 +1471,46 @@ def _label_features_from_text(con, onto: Ontology) -> None:
         )
 
 
+# Mid-level ontology segments that represent fundamentally different
+# families even when their parent matches.  Two ontologies whose
+# second segment falls into different groups here are NOT compatible.
+_INCOMPATIBLE_SECOND_SEGMENT_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"softscape"}),
+    frozenset({"hardscape", "water"}),
+)
+
+
+def _second_segment_group(parts: list[str]) -> frozenset[str] | None:
+    if len(parts) < 2:
+        return None
+    seg = parts[1]
+    for group in _INCOMPATIBLE_SECOND_SEGMENT_GROUPS:
+        if seg in group:
+            return group
+    return None
+
+
 def _ontology_compatible(a: str | None, b: str | None) -> bool:
-    """Two ontology strings are *compatible* if one is a prefix of the other,
-    or they share their first dotted segment (e.g. ``building.footprint``
-    vs ``building.outbuilding``).
+    """Two ontology strings are *compatible* if one is a prefix of the
+    other, or they share their first dotted segment **and** don't sit on
+    opposite sides of an incompatible mid-level split (the canonical
+    case is ``landscape.softscape.*`` vs ``landscape.hardscape.*``).
+    Sibling ontologies under a single parent stay compatible (e.g.
+    ``building.footprint`` and ``building.outbuilding``).
     """
     if not a or not b:
         return False
     if a == b or a.startswith(b + ".") or b.startswith(a + "."):
         return True
-    return a.split(".", 1)[0] == b.split(".", 1)[0]
+    a_parts = a.split(".")
+    b_parts = b.split(".")
+    if a_parts[0] != b_parts[0]:
+        return False
+    ga = _second_segment_group(a_parts)
+    gb = _second_segment_group(b_parts)
+    if ga is not None and gb is not None and ga != gb:
+        return False
+    return True
 
 
 def _drop_unpromoted_pending_features(con) -> None:

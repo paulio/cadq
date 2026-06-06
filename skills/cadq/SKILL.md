@@ -40,7 +40,7 @@ Pick the first that applies:
    - `elevation_max_tool`, `elevation_min_tool`, `elevation_at_tool`,
      `elevation_profile_tool`
    - `nearest_tool`, `topology_adjacent_tool`, `label_search_tool`,
-     `resolve_subject_tool`
+     `labels_unbound_tool`, `resolve_subject_tool`, `reclassify_tool`
    - `garden_tool`, `trees_tool`
    - `plan_tool`, `explain_tool`
 
@@ -190,6 +190,26 @@ The resolver returns ranked candidates with `score`, `match_kind` (one of
 **Disambiguation contract:** when `ambiguous` is `true` (top two scores
 within 10%), do **not** commit to a feature — present `matches[0]` and
 `matches[1]` to the user and ask which one they meant.
+
+**Unknown vocabulary contract:** the cross-layer polygonize pass
+reconstructs polygons for *every* non-numeric label, not just labels in
+the YAML hint vocabulary. Words the rules don't know (e.g. `MACADAM`,
+`DECKING`, `COBBLES`) emerge as features with the placeholder ontology
+`region.unclassified` and `name = <text>`. When the user names one of
+these:
+
+1. Call `resolve_subject_tool` with an `ontology_hint` you infer from
+   the word's meaning (macadam → `landscape.hardscape.road`, decking →
+   `landscape.hardscape.patio`, cobbles → `landscape.hardscape.path`).
+   The resolver uses your hint to demote conflicting candidates without
+   needing the YAML to be updated.
+2. If you want the new ontology to stick (so `features_list --type ...`
+   sees the feature next time), call `reclassify_tool(feature_id,
+   ontology, confidence=0.7, note="...")`. The previous classification
+   is preserved in `evidence` and `ontology_log`.
+
+Use `labels_unbound_tool` to get a sorted list of texts not contained
+by any polygon — helpful for sweeping a drawing's vocabulary up front.
 
 ### "What is the boundary of the driveway?"
 

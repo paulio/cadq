@@ -434,6 +434,151 @@ def adjacent_features(
     return out
 
 
+def labels_unbound(
+    cache: Path,
+    *,
+    min_count: int = 1,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """Return text labels that are NOT contained by any polygon feature.
+
+    Useful for the AI harness to discover unrecognised vocabulary in the
+    drawing ("MACADAM", "DECKING", "COBBLES", ...) and decide whether to
+    classify them via ``resolve_subject(query, ontology_hint=...)`` or
+    surface them to the user.
+
+    Pure-numeric / level annotations (``RL 12.34``, ``+0.05``) are
+    excluded.  Rows are grouped by *normalised* text and sorted by count
+    descending, then by alphabet.
+
+    Args:
+        min_count: only return texts that occur this many times or more.
+        limit: cap on returned rows.
+    """
+    import re as _re
+
+    level_re = _re.compile(
+        r"^(RL|FFL|TBM|FGL|FCL|IL|CL|GL|SL)?\s*[:=]?\s*[+\-]?\d{1,4}(?:\.\d{1,4})?$",
+        _re.IGNORECASE,
+    )
+
+    con = _open(cache)
+    try:
+        text_rows = con.execute(
+            "SELECT id, text, x, y FROM texts"
+        ).fetchall()
+        feat_rows = con.execute(
+            "SELECT wkb FROM features WHERE geom_kind = 'polygon'"
+        ).fetchall()
+    finally:
+        con.close()
+
+    polys: list[BaseGeometry] = []
+    for (blob,) in feat_rows:
+        try:
+            g = shp_wkb.loads(bytes(blob))
+        except Exception:
+            continue
+        if g.is_valid and not g.is_empty:
+            polys.append(g)
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for _tid, text, x, y in text_rows:
+        raw = (text or "").strip()
+        if not raw:
+            continue
+        if level_re.match(raw.replace(" ", "")):
+            continue
+        if all((c.isdigit() or c in ".+-") for c in raw):
+            continue
+        norm = " ".join(raw.split()).lower()
+        pt = Point(float(x), float(y))
+        if any(p.contains(pt) for p in polys):
+            continue
+        bucket = grouped.setdefault(norm, {
+            "text": raw,
+            "normalised": norm,
+            "count": 0,
+            "sample_xy": (float(x), float(y)),
+        })
+        bucket["count"] += 1
+
+    rows = [
+        {
+            "text": b["text"],
+            "normalised": b["normalised"],
+            "count": b["count"],
+            "sample_x": b["sample_xy"][0],
+            "sample_y": b["sample_xy"][1],
+        }
+        for b in grouped.values()
+        if b["count"] >= min_count
+    ]
+    rows.sort(key=lambda r: (-r["count"], r["normalised"]))
+    return rows[: max(1, limit)]
+
+
+def reclassify_feature(
+    cache: Path,
+    feature_id: str,
+    ontology: str,
+    *,
+    confidence: float | None = None,
+    note: str | None = None,
+) -> dict[str, Any] | None:
+    """Commit a new ontology to an existing feature (typically one whose
+    current ontology is ``region.unclassified``).
+
+    Designed for the AI harness: after ``resolve_subject`` returns an
+    unclassified region for an unknown vocabulary word (e.g. "macadam"),
+    the harness's LLM can reason that macadam = road and call this to
+    pin a stable ontology and confidence onto the feature.  The original
+    classification is preserved in ``ontology_log``.
+
+    Returns the updated feature record, or ``None`` if no feature with
+    that id exists.
+    """
+    con = connect(cache)
+    try:
+        row = con.execute(
+            "SELECT ontology, confidence, evidence FROM features WHERE id = ?",
+            [feature_id],
+        ).fetchone()
+        if not row:
+            return None
+        prev_ontology, prev_conf, prev_evidence = row
+        new_conf = float(confidence) if confidence is not None else 0.6
+        try:
+            evidence = json.loads(prev_evidence or "[]")
+        except Exception:
+            evidence = []
+        evidence.append({
+            "rule": "reclassify",
+            "previous_ontology": prev_ontology,
+            "previous_confidence": prev_conf,
+            "new_ontology": ontology,
+            "new_confidence": new_conf,
+            "note": note,
+        })
+        con.execute(
+            """
+            UPDATE features
+            SET ontology = ?, confidence = ?, evidence = ?
+            WHERE id = ?
+            """,
+            [ontology, new_conf, json.dumps(evidence), feature_id],
+        )
+        con.execute(
+            "INSERT INTO ontology_log VALUES (?, ?, ?, ?, ?, ?)",
+            ["feature", feature_id, "reclassify", ontology, new_conf, note],
+        )
+        con.commit()
+    finally:
+        con.close()
+    f = get_feature(cache, feature_id)
+    return feature_to_dict(f) if f else None
+
+
 def label_search(cache: Path, pattern: str) -> list[dict[str, Any]]:
     """Glob-ish search over text labels in the drawing.
 
@@ -504,12 +649,83 @@ def _normalise_query(q: str) -> str:
     return " ".join((q or "").split()).lower()
 
 
+# Mid-level ontology segments that represent fundamentally different
+# families even when their parent matches.  Two ontologies whose
+# second segment falls into different groups here are NOT compatible.
+_INCOMPATIBLE_SECOND_SEGMENT_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"softscape"}),
+    frozenset({"hardscape", "water"}),
+)
+
+
+def _second_segment_group(parts: list[str]) -> frozenset[str] | None:
+    if len(parts) < 2:
+        return None
+    seg = parts[1]
+    for group in _INCOMPATIBLE_SECOND_SEGMENT_GROUPS:
+        if seg in group:
+            return group
+    return None
+
+
+def _ontology_compatible(a: str | None, b: str | None) -> bool:
+    """Two ontology strings are *compatible* if one is a prefix of the
+    other, or they share their first dotted segment **and** don't sit on
+    opposite sides of an incompatible mid-level split (the canonical
+    case is ``landscape.softscape.*`` vs ``landscape.hardscape.*``,
+    which both start with ``landscape`` but are fundamentally different
+    families — plant vs paving — and must not be treated as compatible).
+
+    Sibling ontologies under a single parent stay compatible (e.g.
+    ``building.footprint`` and ``building.outbuilding``).
+    """
+    if not a or not b:
+        return False
+    if a == b or a.startswith(b + ".") or b.startswith(a + "."):
+        return True
+    a_parts = a.split(".")
+    b_parts = b.split(".")
+    if a_parts[0] != b_parts[0]:
+        return False
+    ga = _second_segment_group(a_parts)
+    gb = _second_segment_group(b_parts)
+    if ga is not None and gb is not None and ga != gb:
+        return False
+    return True
+
+
+def _hint_compat_factor(
+    candidate_ontology: str | None,
+    hint_ontology: str | None,
+) -> float:
+    """Score multiplier applied to a label-based match when the *query*
+    matches a ``label_hints`` rule.
+
+    - Compatible candidate (same family) → 1.2 (boost).
+    - No hint, or candidate has no ontology, or candidate is
+      ``region.unclassified`` (placeholder awaiting reclassification) →
+      1.0 (no change).
+    - Conflicting candidate → 0.4 (strongly demote, but keep so the
+      caller can still see it as an alternative).
+    """
+    if hint_ontology is None or candidate_ontology is None:
+        return 1.0
+    if candidate_ontology == "region.unclassified":
+        # Unclassified regions are placeholders; the harness should be
+        # encouraged to consider them and `reclassify` if appropriate.
+        return 1.0
+    if _ontology_compatible(candidate_ontology, hint_ontology):
+        return 1.2
+    return 0.4
+
+
 def resolve_subject(
     cache: Path,
     query: str,
     *,
     rules: str | Path | None = None,
     limit: int = 5,
+    ontology_hint: str | None = None,
 ) -> dict[str, Any]:
     """Map a natural-language subject ("the Shed", "front lawn") to one or
     more candidate features.
@@ -524,6 +740,13 @@ def resolve_subject(
     4. **Ontology hint**: if the query matches a ``label_hints`` rule,
        return all polygon features whose ontology is compatible with the
        hinted ontology. Score 0.5.
+
+    ``ontology_hint`` lets the caller (typically the AI harness) supply
+    the expected ontology directly when the query word isn't in the YAML
+    vocabulary. e.g. when the user says "macadam" the harness can pass
+    ``ontology_hint="landscape.hardscape.road"`` and the resolver will
+    then prefer hardscape polygons containing a MACADAM label and demote
+    incompatible ones — without needing to update the rules file.
 
     The result includes ``ambiguous=True`` when the second-best score is
     within 10% of the best — the caller (or the AI harness) should ask
@@ -540,6 +763,26 @@ def resolve_subject(
             "best": None, "ambiguous": False,
             "note": "empty query",
         }
+
+    # Load ontology up-front — the hint matching the *query itself* is
+    # used to demote candidates whose ontology disagrees with the
+    # subject's expected category (e.g. "Tarmac" inside a tree canopy
+    # shouldn't outrank a hardscape candidate).
+    try:
+        onto = Ontology.load(rules)
+    except Exception:
+        onto = None
+    query_hint = onto.classify_label(norm) if onto else None
+    yaml_hint_ont = query_hint.ontology if query_hint else None
+    # Caller-supplied hint takes precedence over the YAML hint.
+    hint_ont = ontology_hint or yaml_hint_ont
+    hint_source = (
+        "caller" if ontology_hint
+        else ("label_hints" if yaml_hint_ont else None)
+    )
+    hint_confidence = 1.0 if ontology_hint else (
+        query_hint.confidence if query_hint else 0.0
+    )
 
     con = _open(cache)
     try:
@@ -595,20 +838,25 @@ def resolve_subject(
         if text_norm == norm:
             base = 0.95 if relation == "inside" else 0.7
         elif norm in text_norm or text_norm in norm:
-            # Word-boundary check: avoid "shed" matching "shed-end" too
-            # eagerly when the label is wildly different in length.
             ratio = min(len(norm), len(text_norm)) / max(len(norm), len(text_norm))
             if ratio < 0.4:
                 continue
             base = 0.7 if relation == "inside" else 0.5
         else:
             continue
-        score = float(min(1.0, base * (float(conf) if conf is not None else 1.0)))
+        compat = _hint_compat_factor(ontology, hint_ont)
+        score = float(min(1.0, base * (float(conf) if conf is not None else 1.0) * compat))
+        ev: dict[str, Any] = {
+            "label": text, "relation": relation, "binding_rule": rule,
+            "binding_confidence": conf,
+        }
+        if hint_ont is not None:
+            ev["query_hint"] = hint_ont
+            ev["ontology_compat"] = compat
         _record(
             fid, score,
             "exact_label" if text_norm == norm else "substring_label",
-            {"label": text, "relation": relation, "binding_rule": rule,
-             "binding_confidence": conf},
+            ev,
             ontology, name, area_m2, layer, geom_kind,
         )
 
@@ -619,48 +867,52 @@ def resolve_subject(
         if not nname:
             continue
         if nname == norm:
-            score, kind = 0.95, "exact_name"
+            base, kind = 0.95, "exact_name"
         elif norm in nname or nname in norm:
             ratio = min(len(norm), len(nname)) / max(len(norm), len(nname))
             if ratio < 0.4:
                 continue
-            score, kind = 0.7, "substring_name"
+            base, kind = 0.7, "substring_name"
         else:
             continue
+        compat = _hint_compat_factor(ontology, hint_ont)
+        score = float(min(1.0, base * compat))
+        ev = {"name": name, "binding_rule": "features.name"}
+        if hint_ont is not None:
+            ev["query_hint"] = hint_ont
+            ev["ontology_compat"] = compat
         _record(
-            fid, score, kind,
-            {"name": name, "binding_rule": "features.name"},
+            fid, score, kind, ev,
             ontology, name, area_m2, layer, geom_kind,
         )
 
-    # Pass 4: ontology-hint fallback.
-    if not matches:
+    # Pass 4: ontology-hint fallback (uses caller-supplied hint or YAML hint).
+    if not matches and hint_ont is not None:
+        con = _open(cache)
         try:
-            onto = Ontology.load(rules)
-        except Exception:
-            onto = None
-        hint = onto.classify_label(norm) if onto else None
-        if hint is not None:
-            con = _open(cache)
-            try:
-                hint_rows = con.execute(
-                    """
-                    SELECT id, ontology, name, area_m2, layer, geom_kind
-                    FROM features
-                    WHERE ontology = ? OR ontology LIKE ?
-                    """,
-                    [hint.ontology, hint.ontology + ".%"],
-                ).fetchall()
-            finally:
-                con.close()
-            for fid, ontology, name, area_m2, layer, geom_kind in hint_rows:
-                _record(
-                    fid, float(0.5 * hint.confidence), "ontology_hint",
-                    {"hint_ontology": hint.ontology,
-                     "hint_pattern": hint.rule,
-                     "hint_confidence": hint.confidence},
-                    ontology, name, area_m2, layer, geom_kind,
-                )
+            hint_rows = con.execute(
+                """
+                SELECT id, ontology, name, area_m2, layer, geom_kind
+                FROM features
+                WHERE ontology = ? OR ontology LIKE ?
+                """,
+                [hint_ont, hint_ont + ".%"],
+            ).fetchall()
+        finally:
+            con.close()
+        for fid, ontology, name, area_m2, layer, geom_kind in hint_rows:
+            ev = {
+                "hint_ontology": hint_ont,
+                "hint_source": hint_source,
+                "hint_confidence": hint_confidence,
+            }
+            if query_hint is not None and hint_source == "label_hints":
+                ev["hint_pattern"] = query_hint.rule
+            _record(
+                fid, float(0.5 * hint_confidence), "ontology_hint",
+                ev,
+                ontology, name, area_m2, layer, geom_kind,
+            )
 
     ranked = sorted(matches.values(), key=lambda r: r["score"], reverse=True)
     ranked = ranked[: max(1, limit)] if ranked else ranked
@@ -688,6 +940,14 @@ def resolve_subject(
         "matches": ranked,
         "best": best,
         "ambiguous": ambiguous,
+        "hint": (
+            None if hint_ont is None
+            else {
+                "ontology": hint_ont,
+                "source": hint_source,
+                "confidence": hint_confidence,
+            }
+        ),
         "note": note,
     }
 

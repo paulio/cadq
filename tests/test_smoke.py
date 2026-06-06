@@ -23,10 +23,12 @@ from cadq.queries import (
     garden_area,
     info,
     label_search,
+    labels_unbound,
     list_features,
     list_layers,
     nearest_features,
     plan,
+    reclassify_feature,
     resolve_subject,
 )
 
@@ -124,6 +126,39 @@ def _make_sample_dxf(path: Path) -> None:
     )
     msp.add_text("Pond", dxfattribs={"layer": "L-LABELS"}).set_placement((52.5, 17.5))
 
+    # A grass region whose boundary is split across multiple layers — no
+    # single layer's lines form a closed ring, so per-layer polygonize
+    # cannot find it.  The label-driven cross-layer pass must reconstruct
+    # it from the union of these edges.
+    #
+    #   (28,12) ------(Hedge)------ (32,12)         (Wall, x=32)
+    #     |                                                   |
+    #   (Hedge, x=28)                            (32,16)------(Wall, x=32, top edge)
+    #     |                                                   |
+    #   (28,18) ----(Footpath)-----(32,18)
+    msp.add_line((28, 12), (32, 12), dxfattribs={"layer": "L-DRIVEWAY-EDGE"})  # top
+    msp.add_line((28, 12), (28, 18), dxfattribs={"layer": "SiteBdy"})          # left
+    msp.add_line((28, 18), (32, 18), dxfattribs={"layer": "Building"})         # bottom
+    msp.add_line((32, 12), (32, 18), dxfattribs={"layer": "Building"})         # right
+    msp.add_text("GRASS", dxfattribs={"layer": "L-LABELS"}).set_placement((30, 15))
+
+    # An unrecognised-vocabulary region: a closed-cross-layer ring labelled
+    # 'MACADAM'. The word doesn't match any label_hints rule, so the
+    # cross-layer pass must still emit a polygon — with placeholder
+    # ontology 'region.unclassified' — and the harness can later commit a
+    # real ontology via reclassify_feature.
+    #
+    #   (50, 22) ---(SiteBdy)--- (56, 22)
+    #     |                                |
+    #   (Building, x=50)        (Building, x=56)
+    #     |                                |
+    #   (50, 27) --(L-DRIVEWAY-EDGE)-- (56, 27)
+    msp.add_line((50, 22), (56, 22), dxfattribs={"layer": "SiteBdy"})
+    msp.add_line((50, 22), (50, 27), dxfattribs={"layer": "Building"})
+    msp.add_line((56, 22), (56, 27), dxfattribs={"layer": "Building"})
+    msp.add_line((50, 27), (56, 27), dxfattribs={"layer": "L-DRIVEWAY-EDGE"})
+    msp.add_text("MACADAM", dxfattribs={"layer": "L-LABELS"}).set_placement((53, 24.5))
+
     doc.saveas(path)
 
 
@@ -151,8 +186,13 @@ def test_layers_classified(cache: Path) -> None:
 
 def test_lawn_area(cache: Path) -> None:
     lawns = list_features(cache, ontology_prefix="landscape.softscape.lawn")
-    assert len(lawns) == 1
-    assert lawns[0].area_m2 == pytest.approx(100.0, rel=1e-6)
+    # The fixture has two lawn polygons:
+    #   - Front Lawn (10×10 closed polyline on L-LAWN-01) = 100 m²
+    #   - GRASS region reconstructed by cross-layer polygonize = 24 m²
+    assert len(lawns) == 2
+    by_layer = {f.layer: f for f in lawns}
+    assert by_layer["L-LAWN-01"].area_m2 == pytest.approx(100.0, rel=1e-6)
+    assert by_layer[None].area_m2 == pytest.approx(24.0, rel=1e-3)
 
 
 def test_driveway_boundary_geojson(cache: Path) -> None:
@@ -313,9 +353,93 @@ def test_label_search_includes_containing_feature(cache: Path) -> None:
     assert cf is not None
     assert cf["layer"] == "Building"
     assert cf["area_m2"] == pytest.approx(100.0, rel=1e-6)
+
+
+def test_label_driven_polygonize_recovers_cross_layer_grass(cache: Path) -> None:
+    """GRASS region bounded by lines from 3 different layers must be
+    reconstructed by the cross-layer label-driven polygonize pass."""
+    lawns = list_features(cache, ontology_prefix="landscape.softscape.lawn")
+    cross_layer = [
+        f for f in lawns
+        if any(
+            e.get("rule") == "label-driven-polygonize"
+            for e in (f.evidence or [])
+        )
+    ]
+    assert len(cross_layer) == 1, [f.evidence for f in lawns]
+    f = cross_layer[0]
+    # Region is 4x6 = 24 m².
+    assert f.area_m2 == pytest.approx(24.0, rel=1e-3)
+    # Evidence must list the contributing layers across multiple categories.
+    layers = set(f.evidence[0]["layers_used"])
+    assert {"Building", "SiteBdy", "L-DRIVEWAY-EDGE"}.issubset(layers)
     p3 = plan("what is the boundary of the driveway?")
     assert any("driveway" in t for t in p3["suggested_tools"])
     assert any("boundary" in t for t in p3["suggested_tools"])
+
+
+def test_unknown_vocab_polygon_emitted_as_region_unclassified(cache: Path) -> None:
+    """MACADAM is not in the YAML hints. The cross-layer pass must still
+    reconstruct the polygon and label it ``region.unclassified``."""
+    feats = list_features(cache, ontology_prefix="region.unclassified")
+    macadam = [f for f in feats if f.name and f.name.lower() == "macadam"]
+    assert len(macadam) == 1, [f.name for f in feats]
+    f = macadam[0]
+    # Region is 6x5 = 30 m².
+    assert f.area_m2 == pytest.approx(30.0, rel=1e-3)
+    rules = [e.get("rule") for e in (f.evidence or [])]
+    assert "label-driven-polygonize-unclassified" in rules
+
+
+def test_resolve_with_caller_ontology_hint(cache: Path) -> None:
+    """resolve_subject should respect a caller-supplied ontology_hint
+    even when the query word isn't in the YAML rules."""
+    # Without the hint MACADAM still resolves (via exact_label on the
+    # unclassified region), but with a hint the response must surface it.
+    out = resolve_subject(cache, "macadam", ontology_hint="landscape.hardscape.road")
+    assert out["best"] is not None
+    assert out["hint"] is not None
+    assert out["hint"]["source"] == "caller"
+    assert out["hint"]["ontology"] == "landscape.hardscape.road"
+    # Top match must be the unclassified MACADAM region.
+    assert out["matches"][0]["name"] == "MACADAM"
+
+
+def test_reclassify_feature_pins_ontology(cache: Path) -> None:
+    """After reclassify, the feature's ontology and evidence are updated
+    and the previous classification is recorded."""
+    feats = list_features(cache, ontology_prefix="region.unclassified")
+    macadam = next(f for f in feats if f.name and f.name.lower() == "macadam")
+    fid = macadam.id
+    out = reclassify_feature(
+        cache, fid, "landscape.hardscape.road",
+        confidence=0.7, note="macadam = road (LLM-inferred)",
+    )
+    assert out is not None
+    assert out["ontology"] == "landscape.hardscape.road"
+    assert out["confidence"] == pytest.approx(0.7)
+    rules = [e.get("rule") for e in (out["evidence"] or [])]
+    assert "reclassify" in rules
+    # The previous ontology must be preserved in the evidence trail.
+    rec = next(e for e in out["evidence"] if e.get("rule") == "reclassify")
+    assert rec["previous_ontology"] == "region.unclassified"
+    # And subsequent listing must reflect the new ontology.
+    feats2 = list_features(cache, ontology_prefix="landscape.hardscape.road")
+    assert any(f.id == fid for f in feats2)
+
+
+def test_labels_unbound_excludes_contained_and_levels(cache: Path) -> None:
+    """labels_unbound must skip texts inside polygons and pure-numeric/
+    level annotations."""
+    rows = labels_unbound(cache)
+    norms = {r["normalised"] for r in rows}
+    # SHED, GRASS, MACADAM, Pond, Front Lawn all sit inside polygons —
+    # they should NOT appear here.
+    for n in ("shed", "grass", "macadam", "pond", "front lawn"):
+        assert n not in norms, (n, rows)
+    # Pure level texts (RL 17.50, RL 12.00) must be filtered out too.
+    for r in rows:
+        assert not r["normalised"].startswith("rl "), r
 
 
 def test_pascalcase_layer_classification() -> None:

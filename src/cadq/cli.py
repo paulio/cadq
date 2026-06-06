@@ -36,10 +36,12 @@ from cadq.queries import (
     get_feature,
     info as info_drawing,
     label_search,
+    labels_unbound,
     list_features,
     list_layers,
     nearest_features,
     plan as plan_query,
+    reclassify_feature,
     resolve_subject,
 )
 from cadq.store import find_default_cache
@@ -357,6 +359,14 @@ def label_search_cmd(
 def resolve(
     query: str = typer.Argument(..., help="Subject to resolve, e.g. 'Shed'."),
     rules: Path | None = typer.Option(None, "--rules", help="Custom ontology rules YAML."),
+    ontology_hint: str | None = typer.Option(
+        None, "--ontology-hint",
+        help=(
+            "Caller-supplied ontology to bias the search (e.g. "
+            "'landscape.hardscape.road' for a query like 'macadam'). "
+            "Overrides any YAML label_hints match."
+        ),
+    ),
     limit: int = typer.Option(5, "--limit", help="Max candidate matches to return."),
     cache: Path | None = typer.Option(None),
     fmt: str = typer.Option("json", "--format", "-f"),
@@ -367,9 +377,66 @@ def resolve(
     a thing ("the Shed", "front lawn", "main house") rather than passing a
     feature id. Returns ranked candidates with evidence; the AI harness
     should pick `best` unless `ambiguous` is `true`.
+
+    For words not in the YAML vocabulary ("macadam", "decking", ...) the
+    harness can supply ``--ontology-hint`` to bias scoring directly
+    instead of editing the rules file.
     """
     cp = _resolve_cache(cache)
-    _emit(resolve_subject(cp, query, rules=rules, limit=limit), fmt)
+    _emit(
+        resolve_subject(
+            cp, query, rules=rules, limit=limit,
+            ontology_hint=ontology_hint,
+        ),
+        fmt,
+    )
+
+
+@label_app.command("unbound")
+def label_unbound_cmd(
+    min_count: int = typer.Option(1, "--min-count", help="Only show texts seen this many times or more."),
+    limit: int = typer.Option(100, "--limit"),
+    cache: Path | None = typer.Option(None),
+    fmt: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """List labels NOT contained by any polygon feature.
+
+    Useful for discovering vocabulary the ingest pipeline didn't recognise.
+    Pure-numeric / level annotations are excluded automatically.
+    """
+    cp = _resolve_cache(cache)
+    _emit(labels_unbound(cp, min_count=min_count, limit=limit), fmt)
+
+
+@features_app.command("reclassify")
+def features_reclassify_cmd(
+    feature_id: str = typer.Argument(..., help="Feature id to update."),
+    ontology: str = typer.Argument(..., help="New ontology, e.g. 'landscape.hardscape.road'."),
+    confidence: float | None = typer.Option(
+        None, "--confidence",
+        help="Confidence in [0..1]; defaults to 0.6.",
+    ),
+    note: str | None = typer.Option(
+        None, "--note",
+        help="Free-text note recorded alongside the change.",
+    ),
+    cache: Path | None = typer.Option(None),
+    fmt: str = typer.Option("json", "--format", "-f"),
+) -> None:
+    """Commit a new ontology to a feature (typically one currently
+    classified as `region.unclassified`).
+
+    The previous ontology and a `reclassify` rule entry are preserved in
+    `ontology_log` and the feature's `evidence`.
+    """
+    cp = _resolve_cache(cache)
+    out = reclassify_feature(
+        cp, feature_id, ontology, confidence=confidence, note=note,
+    )
+    if out is None:
+        typer.echo(f"Feature not found: {feature_id}", err=True)
+        raise typer.Exit(2)
+    _emit(out, fmt)
 
 
 @app.command()
